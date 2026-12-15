@@ -37,10 +37,13 @@ __all__ = [
     "build_amplicon_molecules",
     "build_fragment_molecules",
     "homopolymer_runs",
+    "iter_amplicon_molecules",
+    "iter_fragment_molecules",
     "reverse_complement",
 ]
 
 _SMEAR_MAX_KEEP = 0.95  # smear products keep at most this fraction of the amplicon
+_HP_RUN_REGEX: dict[int, re.Pattern[str]] = {}
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,15 @@ class MoleculeModel:
         return cls(**kwargs)  # type: ignore[arg-type]
 
 
+def _homopolymer_pattern(min_len: int) -> re.Pattern[str]:
+    eff = max(min_len, 1)
+    pat = _HP_RUN_REGEX.get(eff)
+    if pat is None:
+        pat = re.compile(rf"([ACGT])\1{{{eff - 1},}}")
+        _HP_RUN_REGEX[eff] = pat
+    return pat
+
+
 def homopolymer_runs(seq: str, min_len: int) -> Iterator[tuple[int, int, str]]:
     """Yield (start, end, base) of runs of one base with length >= min_len.
 
@@ -179,29 +191,56 @@ def homopolymer_runs(seq: str, min_len: int) -> Iterator[tuple[int, int, str]]:
     homopolymers: they are not yielded, so they get no stutter and no
     protection from base-level errors.
     """
-    run = re.compile(rf"([ACGT])\1{{{max(min_len, 1) - 1},}}")  # re caches the compile
-    for m in run.finditer(seq.upper()):
-        yield m.start(), m.end(), m.group(1)
+    pat = _homopolymer_pattern(min_len)
+    target = seq if seq.isupper() else seq.upper()
+    for m in pat.finditer(target):
+        start, end = m.span()
+        yield start, end, target[start]
 
 
 def apply_stutter(
-    seq: str, table: StutterTable, strand: str, rng: random.Random
+    seq: str,
+    table: StutterTable,
+    strand: str,
+    rng: random.Random,
+    *,
+    runs: Sequence[tuple[int, int, str]] | None = None,
 ) -> tuple[str, tuple[HpEdit, ...]]:
     """Apply stutter to every homopolymer run of ``seq`` (source orientation)."""
+    if runs is None:
+        pat = _homopolymer_pattern(table.min_len)
+        target = seq if seq.isupper() else seq.upper()
+        runs = [(a, b, target[a]) for m in pat.finditer(target) for a, b in (m.span(),)]
     parts: list[str] = []
     edits: list[HpEdit] = []
     last = 0
-    for start, end, base in homopolymer_runs(seq, table.min_len):
-        delta = table.sample(base, end - start, strand, rng)
+    rand = rng.random
+    cum_get = table._cum_resolved.get
+    cum_for = table._cum_for
+    for start, end, base in runs:
+        run_len = end - start
+        cum_pmf = cum_get((base, run_len, strand))
+        if cum_pmf is None:
+            cum_pmf = cum_for(base, run_len, strand)
+        if not cum_pmf:
+            continue
+        draw = rand()
+        delta = cum_pmf[-1][0]
+        for d, cumulative in cum_pmf:
+            if draw < cumulative:
+                delta = d
+                break
         if delta == 0:
             continue
-        new_len = end - start + delta  # 0: the whole run is dropped (seen in real reads)
+        new_len = run_len + delta  # 0: the whole run is dropped (seen in real reads)
         parts.append(seq[last:start])
         # keep the run's own characters (case); a longer run repeats its last one
         run = seq[start:end]
         parts.append(run[:new_len] if delta < 0 else run + run[-1] * delta)
-        edits.append(HpEdit(start, base, end - start, new_len))
+        edits.append(HpEdit(start, base, run_len, new_len))
         last = end
+    if not parts:
+        return seq, ()
     parts.append(seq[last:])
     return "".join(parts), tuple(edits)
 
@@ -215,13 +254,14 @@ def _finish(
     model: MoleculeModel,
     rng: random.Random,
     detail: str = "",
+    runs: Sequence[tuple[int, int, str]] | None = None,
 ) -> Molecule:
     """Assign strand, apply stutter in source orientation, then orient for sequencing."""
     strand = "+" if rng.random() < model.forward_frac else "-"
     seq: str = source_seq
     edits: tuple[HpEdit, ...] = ()
     if model.stutter is not None:
-        seq, edits = apply_stutter(source_seq, model.stutter, strand, rng)
+        seq, edits = apply_stutter(source_seq, model.stutter, strand, rng, runs=runs)
     if strand == "-":
         seq = reverse_complement(seq)
     return Molecule(mol_id, hap, kind, strand, seq, span[0], span[1], edits, detail)
@@ -284,6 +324,70 @@ def _lognormal_length(median: float, sigma: float, rng: random.Random) -> int:
     return max(1, round(rng.lognormvariate(math.log(median), sigma)))
 
 
+def iter_amplicon_molecules(
+    amplicons: Sequence[str],
+    counts: Sequence[int],
+    model: MoleculeModel,
+    rng: random.Random,
+    *,
+    offtarget_sources: Sequence[SourceInterval] = (),
+    unit_bounds: Sequence[Sequence[int]] = (),
+) -> Iterator[Molecule]:
+    """Stream PCR amplicon molecules in deterministic order (see :func:`build_amplicon_molecules`)."""
+    if len(amplicons) != len(counts):
+        raise ValueError("amplicons and counts must have equal length")
+    sources = [s for s in offtarget_sources if s.seq]
+    if model.offtarget_frac and not sources:
+        raise ValueError("offtarget_sources are required when offtarget_frac > 0")
+    if model.unit_stutter_rate and len(unit_bounds) != len(amplicons):
+        raise ValueError("unit_bounds are required per amplicon when unit_stutter_rate > 0")
+
+    def _generate() -> Iterator[Molecule]:
+        amp_runs = (
+            [tuple(homopolymer_runs(a, model.stutter.min_len)) for a in amplicons]
+            if model.stutter is not None
+            else None
+        )
+        mol_id = 0
+        for hap_index, (amplicon, count) in enumerate(zip(amplicons, counts, strict=True), start=1):
+            partner = amplicons[1 - (hap_index - 1)] if len(amplicons) == 2 else None
+            full_runs = amp_runs[hap_index - 1] if amp_runs is not None else None
+            for _ in range(count):
+                mol_id += 1
+                kind, seq, detail = _choose_product(amplicon, partner, model, rng)
+                if kind == "full" and model.unit_stutter_rate:
+                    slipped = _unit_stutter(amplicon, unit_bounds[hap_index - 1], model, rng)
+                    if slipped:
+                        kind, (seq, detail) = "smear", slipped
+                yield _finish(
+                    mol_id,
+                    hap_index,
+                    kind,
+                    seq,
+                    (0, len(amplicon)),
+                    model,
+                    rng,
+                    detail,
+                    runs=full_runs if seq is amplicon else None,
+                )
+        if model.offtarget_frac:
+            n_off = round(mol_id * model.offtarget_frac / (1.0 - model.offtarget_frac))
+            weights = [len(s.seq) for s in sources]
+            for _ in range(n_off):
+                source = rng.choices(sources, weights=weights)[0]
+                length = min(
+                    len(source.seq),
+                    _lognormal_length(model.offtarget_median_bp, model.offtarget_sigma, rng),
+                )
+                start = rng.randrange(0, len(source.seq) - length + 1)
+                piece = source.seq[start : start + length]
+                span = (source.start + start, source.start + start + length)
+                mol_id += 1
+                yield _finish(mol_id, source.hap, "offtarget", piece, span, model, rng)
+
+    return _generate()
+
+
 def build_amplicon_molecules(
     amplicons: Sequence[str],
     counts: Sequence[int],
@@ -306,42 +410,42 @@ def build_amplicon_molecules(
     one of ``offtarget_sources`` (chosen weighted by length), so it never
     crosses an interval end, and records that haplotype and its coordinates.
     """
-    if len(amplicons) != len(counts):
-        raise ValueError("amplicons and counts must have equal length")
-    sources = [s for s in offtarget_sources if s.seq]
-    if model.offtarget_frac and not sources:
-        raise ValueError("offtarget_sources are required when offtarget_frac > 0")
-    if model.unit_stutter_rate and len(unit_bounds) != len(amplicons):
-        raise ValueError("unit_bounds are required per amplicon when unit_stutter_rate > 0")
-    molecules: list[Molecule] = []
-    for hap_index, (amplicon, count) in enumerate(zip(amplicons, counts, strict=True), start=1):
-        partner = amplicons[1 - (hap_index - 1)] if len(amplicons) == 2 else None
-        for _ in range(count):
-            mol_id = len(molecules) + 1
-            kind, seq, detail = _choose_product(amplicon, partner, model, rng)
-            if kind == "full" and model.unit_stutter_rate:
-                slipped = _unit_stutter(amplicon, unit_bounds[hap_index - 1], model, rng)
-                if slipped:
-                    kind, (seq, detail) = "smear", slipped
-            molecules.append(
-                _finish(mol_id, hap_index, kind, seq, (0, len(amplicon)), model, rng, detail)
-            )
-    if model.offtarget_frac:
-        n_off = round(len(molecules) * model.offtarget_frac / (1.0 - model.offtarget_frac))
-        weights = [len(s.seq) for s in sources]
-        for _ in range(n_off):
-            source = rng.choices(sources, weights=weights)[0]
-            length = min(
-                len(source.seq),
-                _lognormal_length(model.offtarget_median_bp, model.offtarget_sigma, rng),
-            )
-            start = rng.randrange(0, len(source.seq) - length + 1)
-            piece = source.seq[start : start + length]
-            span = (source.start + start, source.start + start + length)
-            molecules.append(
-                _finish(len(molecules) + 1, source.hap, "offtarget", piece, span, model, rng)
-            )
-    return molecules
+    return list(
+        iter_amplicon_molecules(
+            amplicons,
+            counts,
+            model,
+            rng,
+            offtarget_sources=offtarget_sources,
+            unit_bounds=unit_bounds,
+        )
+    )
+
+
+def iter_fragment_molecules(
+    sources: Sequence[str],
+    n_molecules: int,
+    length_median: float,
+    length_sigma: float,
+    model: MoleculeModel,
+    rng: random.Random,
+) -> Iterator[Molecule]:
+    """Stream genomic fragment molecules in deterministic order."""
+    if not sources or n_molecules < 0 or length_median <= 0 or length_sigma <= 0:
+        raise ValueError("sources must be non-empty and length parameters positive")
+
+    def _generate() -> Iterator[Molecule]:
+        hap_ids = range(1, len(sources) + 1)
+        for mol_id in range(1, n_molecules + 1):
+            length = _lognormal_length(length_median, length_sigma, rng)
+            weights = [len(s) + length - 1 for s in sources]
+            hap = rng.choices(hap_ids, weights=weights)[0]
+            source = sources[hap - 1]
+            offset = rng.randrange(-(length - 1), len(source))
+            start, end = max(0, offset), min(len(source), offset + length)
+            yield _finish(mol_id, hap, "fragment", source[start:end], (start, end), model, rng)
+
+    return _generate()
 
 
 def build_fragment_molecules(
@@ -361,17 +465,6 @@ def build_fragment_molecules(
     flanks, VNTR and both alleles are sampled evenly regardless of allele length.
     Fragments overlapping a source end are shorter.
     """
-    if not sources or n_molecules < 0 or length_median <= 0 or length_sigma <= 0:
-        raise ValueError("sources must be non-empty and length parameters positive")
-    molecules: list[Molecule] = []
-    for mol_id in range(1, n_molecules + 1):
-        length = _lognormal_length(length_median, length_sigma, rng)
-        weights = [len(s) + length - 1 for s in sources]
-        hap = rng.choices(range(1, len(sources) + 1), weights=weights)[0]
-        source = sources[hap - 1]
-        offset = rng.randrange(-(length - 1), len(source))
-        start, end = max(0, offset), min(len(source), offset + length)
-        molecules.append(
-            _finish(mol_id, hap, "fragment", source[start:end], (start, end), model, rng)
-        )
-    return molecules
+    return list(
+        iter_fragment_molecules(sources, n_molecules, length_median, length_sigma, model, rng)
+    )

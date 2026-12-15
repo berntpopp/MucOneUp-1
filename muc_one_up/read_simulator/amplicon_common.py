@@ -21,8 +21,13 @@ from Bio import SeqIO
 from ..analysis.frameshift import segment_vntr_unit_bounds
 from ..exceptions import ValidationError
 from ..simulation_statistics import get_haplotype_vntr_bounds
-from .molecule_pipeline import Sequencer, simulate_molecule_reads
-from .molecules import MoleculeModel, SourceInterval, build_amplicon_molecules
+from .molecule_pipeline import EmpiricalSequencer, Sequencer, simulate_molecule_reads
+from .molecules import (
+    MoleculeModel,
+    SourceInterval,
+    build_amplicon_molecules,
+    iter_amplicon_molecules,
+)
 from .pcr_bias import PCRBiasModel
 from .read_profiles import active_read_profile
 from .utils.amplicon_extractor import AmpliconExtractor
@@ -279,21 +284,35 @@ def simulate_truth_tracked_amplicons(
 
     ``config`` locates the VNTR repeat units; it is required for unit stutter.
     """
+    offtarget_sources = (
+        offtarget_intervals(prep.haplotype_sequences, prep.amplicon_sequences)
+        if model.offtarget_frac
+        else ()
+    )
+    unit_bounds = (
+        vntr_unit_bounds(prep.haplotype_sequences, prep.amplicon_sequences, config or {})
+        if model.unit_stutter_rate
+        else ()
+    )
+    if isinstance(sequencer, EmpiricalSequencer):
+        stream = iter_amplicon_molecules(
+            prep.amplicon_sequences,
+            prep.allele_coverages,
+            model,
+            random.Random(seed),
+            offtarget_sources=offtarget_sources,
+            unit_bounds=unit_bounds,
+        )
+        return simulate_molecule_reads(
+            stream, sequencer, work_dir, out_fastq, truth_tsv, base, seed
+        )
     molecules = build_amplicon_molecules(
         prep.amplicon_sequences,
         prep.allele_coverages,
         model,
         random.Random(seed),
-        offtarget_sources=(
-            offtarget_intervals(prep.haplotype_sequences, prep.amplicon_sequences)
-            if model.offtarget_frac
-            else ()
-        ),
-        unit_bounds=(
-            vntr_unit_bounds(prep.haplotype_sequences, prep.amplicon_sequences, config or {})
-            if model.unit_stutter_rate
-            else ()
-        ),
+        offtarget_sources=offtarget_sources,
+        unit_bounds=unit_bounds,
     )
     logging.info("Truth-tracked amplicon simulation: %d molecules", len(molecules))
     return simulate_molecule_reads(molecules, sequencer, work_dir, out_fastq, truth_tsv, base, seed)

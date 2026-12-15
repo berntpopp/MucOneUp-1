@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+from collections.abc import Iterable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,7 @@ from Bio import SeqIO
 
 from .constants import MINIMAP2_PRESET_ONT
 from .molecule_pipeline import EmpiricalSequencer, PbsimRun, sequencer_for, simulate_molecule_reads
-from .molecules import MoleculeModel, build_fragment_molecules
+from .molecules import Molecule, MoleculeModel, build_fragment_molecules, iter_fragment_molecules
 from .pipeline_utils import (
     create_pipeline_metadata,
     intermediate_work_dir,
@@ -123,13 +124,24 @@ def simulate_ont_fragment_pipeline(
     logging.info(
         "ONT fragment simulation: %d reads, median %.0f bp", n_reads, fragments.length_median
     )
-    molecules = build_fragment_molecules(
-        sources,
-        n_reads,
-        fragments.length_median,
-        fragments.length_sigma,
-        molecules_model,
-        random.Random(seed),
+    molecules: Iterable[Molecule] = (
+        iter_fragment_molecules(
+            sources,
+            n_reads,
+            fragments.length_median,
+            fragments.length_sigma,
+            molecules_model,
+            random.Random(seed),
+        )
+        if is_empirical
+        else build_fragment_molecules(
+            sources,
+            n_reads,
+            fragments.length_median,
+            fragments.length_sigma,
+            molecules_model,
+            random.Random(seed),
+        )
     )
     with intermediate_work_dir(config, output_dir, "ont_fragment_sim_") as tmp:
         simulate_molecule_reads(molecules, sequencer, tmp, fastq, truth, output_base, seed)

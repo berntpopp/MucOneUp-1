@@ -88,20 +88,19 @@ def _resolve_template(read_name: str, mapping: Mapping[str, str], zmw: Mapping[s
     raise ReadSimulationError(f"Simulated read '{read_name}' has no template in the pbsim3 MAF")
 
 
-def _truth_row(read_id: str, molecule: Molecule) -> list[str]:
+def format_read_id(base: str, molecule: Molecule) -> str:
+    """Unique truth-bearing read identifier for ``molecule``."""
+    return f"{base}_h{molecule.hap}_{template_id(molecule.id)}"
+
+
+def format_truth_line(read_id: str, molecule: Molecule) -> str:
+    """Tab-separated truth manifest line (with trailing newline) for one read."""
     edits = ",".join(f"{e.pos}:{e.base}:{e.true_len}>{e.new_len}" for e in molecule.hp_edits)
-    return [
-        read_id,
-        str(molecule.hap),
-        str(molecule.id),
-        molecule.kind,
-        molecule.strand,
-        str(molecule.src_start),
-        str(molecule.src_end),
-        str(len(molecule.hp_edits)),
-        edits,
-        molecule.detail,
-    ]
+    return (
+        f"{read_id}\t{molecule.hap}\t{molecule.id}\t{molecule.kind}\t{molecule.strand}\t"
+        f"{molecule.src_start}\t{molecule.src_end}\t{len(molecule.hp_edits)}\t{edits}\t"
+        f"{molecule.detail}\n"
+    )
 
 
 def relabel_reads(
@@ -124,8 +123,8 @@ def relabel_reads(
         for fastq in fastqs:
             for name, seq, qual in iter_fastq(Path(fastq)):
                 molecule = molecules[molecule_index(_resolve_template(name, read_templates, zmw))]
-                read_id = f"{base}_h{molecule.hap}_{template_id(molecule.id)}"
+                read_id = format_read_id(base, molecule)
                 fq_out.write(f"@{read_id}\n{seq}\n+\n{qual}\n")
-                truth_out.write("\t".join(_truth_row(read_id, molecule)) + "\n")
+                truth_out.write(format_truth_line(read_id, molecule))
                 count += 1
     return count
