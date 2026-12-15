@@ -327,6 +327,14 @@ def process_mutation_config(
     if args.mutation_targets and not args.mutation_name:
         raise ValidationError("--mutation-targets requires --mutation-name")
 
+    if getattr(args, "sweep_mutation_positions", None):
+        if not args.mutation_name:
+            raise ValidationError("--sweep-mutation-positions requires --mutation-name")
+        if args.mutation_targets:
+            raise ValidationError(
+                "--sweep-mutation-positions cannot be combined with --mutation-targets"
+            )
+
     # Process standard mutation args
     if args.mutation_name:
         if "," in args.mutation_name:

@@ -121,6 +121,7 @@ def orfs(ctx, input_fastas, out_dir, out_base, orf_min_aa, orf_aa_prefix):
             left_const=left_const,
             right_const=right_const,
             toxic_config=config.get("toxic_protein_detection"),
+            repeats_dict=config.get("repeats"),
         )
 
     logging.info("ORF prediction completed for all %d file(s).", total_files)

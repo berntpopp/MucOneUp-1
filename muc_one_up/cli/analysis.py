@@ -310,6 +310,7 @@ def run_orf_analysis_standalone(
     left_const: str | None = None,
     right_const: str | None = None,
     toxic_config: dict[str, Any] | None = None,
+    repeats_dict: dict[str, str] | None = None,
 ) -> None:
     """Run ORF prediction and toxic protein detection on a FASTA file.
 
@@ -320,6 +321,11 @@ def run_orf_analysis_standalone(
     from Bio.Seq import Seq
     from Bio.SeqRecord import SeqRecord
 
+    from ..analysis.frameshift import (
+        Exon2FrameshiftResult,
+        analyze_exon2_frameshift,
+        summarize_diploid_frameshift,
+    )
     from ..exceptions import MucOneUpError, ValidationError
     from ..read_simulator.utils.sequence_utils import reverse_complement
     from ..toxic_protein_detector import scan_orf_fasta
@@ -341,8 +347,22 @@ def run_orf_analysis_standalone(
     orf_output = out_path / f"{out_base}.orfs.fa"
 
     predicted_orfs: list[SeqRecord] = []
+    exon2_results: list[Exon2FrameshiftResult] = []
+    exon2_record_ids: list[str] = []
+    has_dna_flanks = _is_dna(left_const) and _is_dna(right_const)
+
     for record in records:
         dna_seq = str(record.seq).upper()
+        if has_dna_flanks and left_const and right_const:
+            left_len = len(left_const)
+            right_len = len(right_const)
+            if len(dna_seq) >= left_len + right_len:
+                vntr_seq = dna_seq[left_len : len(dna_seq) - right_len]
+                right_seq = dna_seq[len(dna_seq) - right_len :]
+                exon2_results.append(
+                    analyze_exon2_frameshift(vntr_seq, right_seq, repeats_dict=repeats_dict)
+                )
+                exon2_record_ids.append(record.id)
         try:
             orfs = find_orfs_in_memory(
                 seq=dna_seq,
@@ -402,9 +422,15 @@ def run_orf_analysis_standalone(
         if "toxic_cutoff" in toxic_config:
             detection_kwargs["toxic_detection_cutoff"] = toxic_config["toxic_cutoff"]
 
-    stats = scan_orf_fasta(
-        str(orf_output), left_const=left_pep, right_const=right_pep, **detection_kwargs
+    stats: dict[str, Any] = dict(
+        scan_orf_fasta(
+            str(orf_output), left_const=left_pep, right_const=right_pep, **detection_kwargs
+        )
     )
+    if exon2_results:
+        stats["muc1_fs_summary"] = summarize_diploid_frameshift(
+            exon2_results, record_ids=exon2_record_ids
+        )
 
     stats_file = out_path / f"{out_base}.orf_stats.json"
     try:
