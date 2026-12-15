@@ -36,6 +36,23 @@ def _add_companion_fields(
     report.update(fields)
 
 
+def _resolved_mutation_targets(
+    mutation_positions: Any, cli_targets: list[str] | None
+) -> list[str] | None:
+    """Format resolved mutation targets as ``['hap,rep', ...]``, falling back to CLI targets."""
+    if not mutation_positions:
+        return cli_targets
+    formatted: list[str] = []
+    for target in mutation_positions:
+        if hasattr(target, "haplotype_index") and hasattr(target, "repeat_index"):
+            formatted.append(f"{target.haplotype_index},{target.repeat_index}")
+        elif isinstance(target, (tuple, list)) and len(target) == 2:
+            formatted.append(f"{target[0]},{target[1]}")
+        else:
+            formatted.append(str(target))
+    return formatted
+
+
 def write_simulation_statistics(
     args,
     config,
@@ -76,6 +93,10 @@ def write_simulation_statistics(
         logging.error(f"Unexpected error collecting provenance metadata: {e}", exc_info=True)
         provenance_info = None
 
+    resolved_targets = _resolved_mutation_targets(
+        mutation_positions, getattr(args, "mutation_targets", None)
+    )
+
     if dual_mutation_mode:
         normal_stats_report = generate_simulation_statistics(
             start_time=iteration_start,
@@ -92,7 +113,10 @@ def write_simulation_statistics(
             end_time=iteration_end,
             simulation_results=mutated_results,
             config=config,
-            mutation_info={"mutation_name": mutation_pair[1]},
+            mutation_info={
+                "mutation_name": mutation_pair[1],
+                "mutation_targets": resolved_targets,
+            },
             vntr_coverage=vntr_coverage_stats,
             applied_snp_info=applied_snp_info_mut,
             provenance_info=provenance_info,
@@ -125,7 +149,7 @@ def write_simulation_statistics(
         if args.mutation_name:
             mutation_info = {
                 "mutation_name": args.mutation_name,
-                "mutation_targets": args.mutation_targets,
+                "mutation_targets": resolved_targets,
             }
 
         stats_report = generate_simulation_statistics(

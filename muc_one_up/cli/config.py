@@ -327,7 +327,8 @@ def process_mutation_config(
     if args.mutation_targets and not args.mutation_name:
         raise ValidationError("--mutation-targets requires --mutation-name")
 
-    if getattr(args, "sweep_mutation_positions", None):
+    sweep_spec = getattr(args, "sweep_mutation_positions", None)
+    if isinstance(sweep_spec, str) and sweep_spec:
         if not args.mutation_name:
             raise ValidationError("--sweep-mutation-positions requires --mutation-name")
         if args.mutation_targets:
@@ -339,6 +340,11 @@ def process_mutation_config(
     if args.mutation_name:
         if "," in args.mutation_name:
             mutation_pair = [s.strip() for s in args.mutation_name.split(",")]
+            if len(mutation_pair) != 2 or not mutation_pair[1]:
+                raise ValidationError(
+                    "In dual simulation mode, --mutation-name must contain exactly two "
+                    f"mutations ('normal,<mutation>'), got '{args.mutation_name}'"
+                )
             if mutation_pair[0].lower() != "normal":
                 raise ValidationError(
                     "In dual simulation mode, the first mutation-name must be 'normal' "

@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import gzip
 import itertools
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import IO
 
 from ..exceptions import ReadSimulationError
 from .molecules import Molecule
+from .utils.fastq_utils import iter_fastq, open_text_auto
 
 TRUTH_COLUMNS = (
     "read_id",
@@ -43,15 +43,11 @@ def molecule_index(template: str) -> int:
     return int(template.lstrip("m"))
 
 
-def _open_text(path: Path) -> IO[str]:
-    return gzip.open(path, "rt") if path.suffix == ".gz" else open(path)
-
-
 def parse_maf_read_templates(maf_path: Path) -> dict[str, str]:
     """Map read name -> template name from a pbsim3 MAF (template line, then read line)."""
     mapping: dict[str, str] = {}
     block: list[str] = []
-    with _open_text(Path(maf_path)) as handle:
+    with open_text_auto(Path(maf_path), "rt") as handle:
         for line in itertools.chain(handle, ("\n",)):
             if line.startswith("s "):
                 block.append(line.split()[1])
@@ -81,13 +77,6 @@ def parse_maf_files(maf_paths: Iterable[Path]) -> dict[str, str]:
                 )
             mapping[read_name] = tmpl
     return mapping
-
-
-def _read_fastq(path: Path) -> Iterator[tuple[str, str, str]]:
-    with _open_text(path) as handle:
-        while header := handle.readline():
-            seq, _, qual = handle.readline(), handle.readline(), handle.readline()
-            yield header[1:].split()[0], seq.rstrip("\n"), qual.rstrip("\n")
 
 
 def _resolve_template(read_name: str, mapping: Mapping[str, str], zmw: Mapping[str, str]) -> str:
@@ -133,7 +122,7 @@ def relabel_reads(
     with open(out_fastq, "w") as fq_out, gzip.open(truth_tsv, "wt") as truth_out:
         truth_out.write("\t".join(TRUTH_COLUMNS) + "\n")
         for fastq in fastqs:
-            for name, seq, qual in _read_fastq(Path(fastq)):
+            for name, seq, qual in iter_fastq(Path(fastq)):
                 molecule = molecules[molecule_index(_resolve_template(name, read_templates, zmw))]
                 read_id = f"{base}_h{molecule.hap}_{template_id(molecule.id)}"
                 fq_out.write(f"@{read_id}\n{seq}\n+\n{qual}\n")

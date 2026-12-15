@@ -11,6 +11,7 @@ penalty factor 0.39 derived from 1,043 CerKiD Berlin Twist v2 exomes.
 import logging
 from pathlib import Path
 
+from muc_one_up.exceptions import MucOneUpError
 from muc_one_up.read_simulator.utils import bed, samtools
 from muc_one_up.read_simulator.wrappers.samtools_coverage import (
     calculate_target_coverage,
@@ -30,7 +31,7 @@ DEFAULT_VNTR_REGION = {
 }
 
 
-class VNTREfficiencyError(Exception):
+class VNTREfficiencyError(MucOneUpError):
     """Exception raised for VNTR efficiency modeling failures."""
 
     pass

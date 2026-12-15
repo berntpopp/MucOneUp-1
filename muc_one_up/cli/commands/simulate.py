@@ -238,7 +238,9 @@ def simulate(ctx, **kwargs):
                         variant="mut" if dual_mutation_mode else "",
                     )
                 )
-                stats_data = json.loads(stats_path.read_text(encoding="utf-8"))
+                from ...simulation_statistics import read_statistics_report
+
+                stats_data = read_statistics_report(stats_path)
                 fs_summary = stats_data.get("muc1_fs_summary", {})
                 sweep_entries.append(
                     {

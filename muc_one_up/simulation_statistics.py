@@ -448,6 +448,13 @@ def generate_simulation_statistics(
     return report
 
 
+def read_statistics_report(input_path: str | Path) -> dict[str, Any]:
+    """Read a simulation statistics report JSON file."""
+    with Path(input_path).open(encoding="utf-8") as fh:
+        data: dict[str, Any] = json.load(fh)
+    return data
+
+
 def write_statistics_report(report: dict[str, Any], output_path: str) -> None:
     """
     Write the simulation statistics report to a JSON file.

@@ -62,7 +62,29 @@ def segment_vntr_unit_bounds(vntr_seq: str, repeat_seqs: set[str], unit_len: int
     pos = 0
     while pos < n:
         if pos + unit_len <= n and vntr[pos : pos + unit_len] in repeat_seqs:
-            pos += unit_len
+            after = pos + unit_len
+            if after == n or (
+                after + unit_len <= n and vntr[after : after + unit_len] in repeat_seqs
+            ):
+                pos = after
+                bounds.append(pos)
+                continue
+            # A mutated unit with a terminal insertion (e.g. X:dupA = X + "A") matches
+            # a canonical repeat over its first unit_len bases; absorb tiny trailing
+            # bases (< unit_len // 2) rather than emitting a spurious 1-bp unit.
+            half_unit = max(1, unit_len // 2)
+            if n - after < half_unit:
+                bounds.append(n)
+                break
+            absorbed: int | None = None
+            max_probe = min(after + half_unit - 1, n - unit_len)
+            for nxt in range(after + 1, max_probe + 1):
+                if prefixes and vntr[nxt : nxt + 6] not in prefixes:
+                    continue
+                if vntr[nxt : nxt + unit_len] in repeat_seqs:
+                    absorbed = nxt
+                    break
+            pos = absorbed if absorbed is not None else after
             bounds.append(pos)
             continue
 

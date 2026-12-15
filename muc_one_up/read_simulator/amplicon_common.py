@@ -18,17 +18,14 @@ from typing import Any
 
 from Bio import SeqIO
 
+from ..analysis.frameshift import segment_vntr_unit_bounds
+from ..exceptions import ValidationError
 from ..simulation_statistics import get_haplotype_vntr_bounds
 from .molecule_pipeline import Sequencer, simulate_molecule_reads
 from .molecules import MoleculeModel, SourceInterval, build_amplicon_molecules
 from .pcr_bias import PCRBiasModel
 from .read_profiles import active_read_profile
 from .utils.amplicon_extractor import AmpliconExtractor
-from .utils.reference_utils import (
-    extract_haplotypes,
-    is_diploid_reference,
-    validate_reference_compatibility,
-)
 from .utils.template_generator import generate_template_fasta
 
 
@@ -70,14 +67,15 @@ def extract_and_prepare_amplicons(
     expected_product_range: tuple[int, int] | None = None,
     pcr_bias_config: dict[str, Any] | None = None,
     seed: int | None = None,
+    generate_templates: bool = True,
 ) -> AmpliconPrep:
     """Extract amplicons and prepare template FASTAs for simulation.
 
     Stages:
-    1. Detect diploid, split haplotypes if needed
+    1. Parse input FASTA once and detect ploidy
     2. Extract amplicon via primer binding sites
     3. Compute PCR bias coverage split (diploid only)
-    4. Generate template FASTAs (N copies per allele)
+    4. Generate template FASTAs (N copies per allele) when ``generate_templates`` is True
 
     Args:
         input_fa: Path to input FASTA (haploid or diploid).
@@ -88,24 +86,38 @@ def extract_and_prepare_amplicons(
         expected_product_range: Optional (min, max) expected amplicon size.
         pcr_bias_config: PCR bias config dict (preset, stochastic, etc.).
         seed: Random seed for reproducibility.
+        generate_templates: When False, skip writing ``amplicon_hap*.fa`` and
+            ``template_hap*.fa`` (unused by truth-tracked/empirical paths).
 
     Returns:
         AmpliconPrep with template paths, coverage per allele, etc.
     """
     intermediate_files: list[str] = []
 
-    # STAGE 1: Haplotype detection and extraction
-    validate_reference_compatibility(input_fa, min_sequences=1, max_sequences=2)
-    diploid = is_diploid_reference(input_fa)
+    # STAGE 1: Parse input FASTA once and validate sequence count
+    input_path = Path(input_fa)
+    if not input_path.exists():
+        raise ValidationError(f"Reference file not found: {input_path}")
+    if not input_path.is_file():
+        raise ValidationError(f"Reference path is not a file: {input_path}")
+    try:
+        with open(input_path) as fh:
+            records = list(SeqIO.parse(fh, "fasta"))
+    except Exception as e:
+        raise ValidationError(f"Failed to parse FASTA file {input_path}: {e}") from e
+    if not records:
+        raise ValidationError(f"FASTA file is empty: {input_path}")
+    if len(records) > 2:
+        raise ValidationError(
+            f"Reference {input_fa} has {len(records)} sequences, but maximum 2 allowed"
+        )
 
+    diploid = len(records) == 2
+    haplotype_sequences = [str(rec.seq) for rec in records]
     if diploid:
-        logging.info("STAGE 1: Extracting haplotypes from diploid reference")
-        hap1_fa, hap2_fa = extract_haplotypes(input_fa, work_dir, base_name="amplicon_sim")
-        haplotype_fastas = [hap1_fa, hap2_fa]
-        intermediate_files.extend([hap1_fa, hap2_fa])
+        logging.info("STAGE 1: Loaded 2 haplotypes from diploid reference")
     else:
-        logging.info("STAGE 1: Haploid reference — skipping extraction")
-        haplotype_fastas = [input_fa]
+        logging.info("STAGE 1: Haploid reference loaded")
 
     # STAGE 2: Amplicon extraction per haplotype
     logging.info("STAGE 2: Extracting amplicons via primer binding sites")
@@ -117,9 +129,9 @@ def extract_and_prepare_amplicons(
     )
 
     amplicon_results = []
-    for i, hap_fa in enumerate(haplotype_fastas, 1):
-        amp_out = str(work_dir / f"amplicon_hap{i}.fa")
-        result = extractor.extract(hap_fa, amp_out)
+    for i, (rec, seq) in enumerate(zip(records, haplotype_sequences, strict=True), 1):
+        amp_out = str(work_dir / f"amplicon_hap{i}.fa") if generate_templates else None
+        result = extractor.extract_sequence(seq, rec.id, output_path=amp_out)
         amplicon_results.append(result)
         logging.info("  Haplotype %d amplicon: %d bp", i, result.length)
 
@@ -156,20 +168,22 @@ def extract_and_prepare_amplicons(
         logging.info("STAGE 3: Haploid — full coverage to single allele")
         allele_counts = [total_coverage]
 
-    # STAGE 4: Template FASTA generation
-    logging.info("STAGE 4: Generating template FASTAs")
-
+    # STAGE 4: Template FASTA generation (skipped on truth-tracked/empirical paths)
     template_fastas: list[Path] = []
-    for i, (amp_result, count) in enumerate(zip(amplicon_results, allele_counts, strict=False), 1):
-        template_out = work_dir / f"template_hap{i}.fa"
-        generate_template_fasta(amp_result.fasta_path, count, str(template_out))
-        template_fastas.append(template_out)
-        logging.info(
-            "  Haplotype %d: %d copies of %d bp amplicon",
-            i,
-            count,
-            amp_result.length,
-        )
+    if generate_templates:
+        logging.info("STAGE 4: Generating template FASTAs")
+        for i, (amp_result, count) in enumerate(
+            zip(amplicon_results, allele_counts, strict=False), 1
+        ):
+            template_out = work_dir / f"template_hap{i}.fa"
+            generate_template_fasta(amp_result.fasta_path, count, str(template_out))
+            template_fastas.append(template_out)
+            logging.info(
+                "  Haplotype %d: %d copies of %d bp amplicon",
+                i,
+                count,
+                amp_result.length,
+            )
 
     return AmpliconPrep(
         allele_templates=template_fastas,
@@ -179,7 +193,7 @@ def extract_and_prepare_amplicons(
         intermediate_files=intermediate_files,
         is_diploid=diploid,
         amplicon_sequences=[r.sequence for r in amplicon_results],
-        haplotype_sequences=[str(next(SeqIO.parse(fa, "fasta")).seq) for fa in haplotype_fastas],
+        haplotype_sequences=haplotype_sequences,
     )
 
 
@@ -229,9 +243,10 @@ def vntr_unit_bounds(
     """VNTR repeat-unit boundaries (unit starts plus VNTR end) per amplicon, amplicon frame.
 
     The VNTR is the haplotype minus the config's left/right constants, as in the
-    simulation statistics. Units are read off the sequence: known config repeats
-    from the VNTR start, then from its end; whatever lies between (a mutated or
-    SNP-carrying stretch) stays one block, so no unit is ever cut.
+    simulation statistics. Units are segmented left-to-right against canonical
+    config repeats with resynchronization after mutated or SNP-carrying units,
+    preserving exact identical bounds on 0/1-mutation alleles while avoiding
+    multi-mutation block collapse.
     """
     repeats = {s.upper() for s in config.get("repeats", {}).values()}
     unit_lens = {len(s) for s in repeats}
@@ -244,14 +259,7 @@ def vntr_unit_bounds(
         start, end = get_haplotype_vntr_bounds(seq, config)
         if pos < 0 or start < pos or end > pos + len(amplicon) or end - start < unit:
             raise ValueError(f"haplotype {hap}: the VNTR is not inside the amplicon")
-        vntr = seq[start:end].upper()
-        left = [0]
-        while left[-1] + unit <= len(vntr) and vntr[left[-1] : left[-1] + unit] in repeats:
-            left.append(left[-1] + unit)
-        right = [len(vntr)]
-        while right[-1] - unit >= left[-1] and vntr[right[-1] - unit : right[-1]] in repeats:
-            right.append(right[-1] - unit)
-        units = sorted(set(left) | set(right))
+        units = segment_vntr_unit_bounds(seq[start:end], repeats, unit_len=unit)
         bounds.append([start - pos + b for b in units])
     return bounds
 
