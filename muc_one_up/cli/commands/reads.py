@@ -303,6 +303,22 @@ def illumina(
     )
 
 
+def _parse_allele_weights(raw: str | None) -> list[float] | None:
+    """Parse comma-separated non-negative allele weights (e.g. '0.5,0.35,0.15')."""
+    if raw is None:
+        return None
+    parts = [s.strip() for s in raw.split(",") if s.strip()]
+    if not parts:
+        raise click.BadParameter("Provide comma-separated numbers, e.g. '0.5,0.35,0.15'.")
+    try:
+        weights = [float(p) for p in parts]
+    except ValueError as exc:
+        raise click.BadParameter(f"Invalid float in --allele-weights '{raw}': {exc}") from exc
+    if any(w < 0.0 for w in weights) or sum(weights) <= 0.0:
+        raise click.BadParameter("Weights must be non-negative with a positive sum.")
+    return weights
+
+
 @reads.command()
 @click.option(
     "--min-read-length",
@@ -337,6 +353,12 @@ def illumina(
     default=None,
     help="pbsim3-fragments: FASTA with 'left'/'right' records added around each haplotype.",
 )
+@click.option(
+    "--allele-weights",
+    type=str,
+    default=None,
+    help="pbsim3-fragments: comma-separated per-haplotype molar weights (e.g. '0.5,0.35,0.15' for mosaic VAF).",
+)
 @threads_option
 @read_profile_option
 @no_align_option
@@ -358,6 +380,7 @@ def ont(
     read_length_median,
     read_length_sigma,
     flank_fasta,
+    allele_weights,
     read_profile,
     threads,
 ):
@@ -409,6 +432,7 @@ def ont(
     elif "coverage" not in ns:
         ns["coverage"] = config["read_simulation"]["coverage"]
 
+    parsed_weights = _parse_allele_weights(allele_weights)
     if simulator == "pbsim3-fragments":
         config = apply_cli_read_model(config, read_profile, "ont-fragments")
         config["read_simulation"]["simulator"] = "ont-fragments"
@@ -424,6 +448,7 @@ def ont(
             "length_sigma": read_length_sigma,
             "flank_fasta": flank_fasta,
             "seed": fragment_seed,
+            "allele_weights": parsed_weights,
         }
         config["ont_fragment_params"] = {
             **config.get("ont_fragment_params", {}),
@@ -431,6 +456,8 @@ def ont(
         }
     elif read_profile:
         raise click.ClickException("--read-profile requires --simulator pbsim3-fragments")
+    elif parsed_weights is not None:
+        raise click.ClickException("--allele-weights requires --simulator pbsim3-fragments")
 
     if threads is not None:
         config.setdefault("nanosim_params", {})["num_threads"] = threads
@@ -610,6 +637,12 @@ def pacbio(
     help="Sequencing platform for amplicon simulation. Default: the read profile's "
     "platform when a profile is used, otherwise pacbio.",
 )
+@click.option(
+    "--allele-weights",
+    type=str,
+    default=None,
+    help="Comma-separated per-haplotype starting molar weights (e.g. '0.5,0.35,0.15' for mosaicism).",
+)
 @threads_option
 @read_profile_option
 @no_align_option
@@ -627,6 +660,7 @@ def amplicon(
     pcr_preset,
     stochastic_pcr,
     platform,
+    allele_weights,
     seed,
     track_read_source,
     read_profile,
@@ -735,6 +769,9 @@ def amplicon(
         config["amplicon_params"]["pcr_bias"]["preset"] = pcr_preset
     if stochastic_pcr:
         config["amplicon_params"]["pcr_bias"]["stochastic"] = True
+    parsed_weights = _parse_allele_weights(allele_weights)
+    if parsed_weights is not None:
+        config["amplicon_params"]["allele_weights"] = parsed_weights
 
     _run_batch_simulation(
         config,

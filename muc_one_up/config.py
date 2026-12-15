@@ -355,6 +355,11 @@ CONFIG_SCHEMA: dict[str, Any] = {
                 "seed": {"type": ["number", "null"]},
                 "keep_intermediate_files": {"type": "boolean"},
                 "assay_type": {"type": "string"},
+                "allele_weights": {
+                    "type": ["array", "null"],
+                    "items": {"type": "number", "minimum": 0},
+                    "minItems": 1,
+                },
                 "vntr_capture_efficiency": {
                     "type": "object",
                     "properties": {
@@ -534,6 +539,11 @@ CONFIG_SCHEMA: dict[str, Any] = {
                     "minItems": 2,
                     "maxItems": 2,
                 },
+                "allele_weights": {
+                    "type": ["array", "null"],
+                    "items": {"type": "number", "minimum": 0},
+                    "minItems": 1,
+                },
                 "pcr_bias": {
                     "type": "object",
                     "properties": {
@@ -558,6 +568,11 @@ CONFIG_SCHEMA: dict[str, Any] = {
                 "length_sigma": {"type": "number", "exclusiveMinimum": 0},
                 "flank_fasta": {"type": ["string", "null"]},
                 "seed": {"type": ["integer", "null"]},
+                "allele_weights": {
+                    "type": ["array", "null"],
+                    "items": {"type": "number", "minimum": 0},
+                    "minItems": 1,
+                },
             },
             "additionalProperties": False,
         },

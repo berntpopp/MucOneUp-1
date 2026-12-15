@@ -124,6 +124,9 @@ def simulate_ont_fragment_pipeline(
     logging.info(
         "ONT fragment simulation: %d reads, median %.0f bp", n_reads, fragments.length_median
     )
+    allele_weights = params.get("allele_weights")
+    if allele_weights is None:
+        allele_weights = rs.get("allele_weights")
     molecules: Iterable[Molecule] = (
         iter_fragment_molecules(
             sources,
@@ -132,6 +135,7 @@ def simulate_ont_fragment_pipeline(
             fragments.length_sigma,
             molecules_model,
             random.Random(seed),
+            allele_weights=allele_weights,
         )
         if is_empirical
         else build_fragment_molecules(
@@ -141,6 +145,7 @@ def simulate_ont_fragment_pipeline(
             fragments.length_sigma,
             molecules_model,
             random.Random(seed),
+            allele_weights=allele_weights,
         )
     )
     with intermediate_work_dir(config, output_dir, "ont_fragment_sim_") as tmp:

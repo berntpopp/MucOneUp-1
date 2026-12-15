@@ -157,6 +157,9 @@ def simulate_amplicon_reads_pipeline(
 
     # PCR bias config
     pcr_bias_config = amplicon_params.get("pcr_bias", {})
+    allele_weights = amplicon_params.get("allele_weights")
+    if allele_weights is None:
+        allele_weights = _rs_raw.get("allele_weights")
 
     # Output paths
     output_dir, output_base = resolve_pipeline_outputs(input_fa, _rs_raw, output_config)
@@ -183,6 +186,7 @@ def simulate_amplicon_reads_pipeline(
                 pcr_bias_config=pcr_bias_config,
                 seed=seed,
                 generate_templates=model is None,
+                allele_weights=allele_weights,
             )
 
             intermediate_files.extend(prep.intermediate_files)

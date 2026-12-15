@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import random
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from typing import NamedTuple
 
@@ -43,6 +43,7 @@ __all__ = [
 ]
 
 _SMEAR_MAX_KEEP = 0.95  # smear products keep at most this fraction of the amplicon
+_CHIMERA_MODES = ("fraction", "unit_boundary")
 _HP_RUN_REGEX: dict[int, re.Pattern[str]] = {}
 
 
@@ -102,6 +103,10 @@ class MoleculeModel:
     # slip size drawn from the signed-units pmf ({-1: ..., 1: ...}).
     unit_stutter_rate: float = 0.0
     unit_stutter_pmf: Pmf = ()
+    # Opt-in v5+ realism controls (defaults preserve v1..v4 byte-identity).
+    unit_stutter_interior_margin: int = 0
+    unit_stutter_skip_noncanonical: bool = False
+    chimera_mode: str = "fraction"
 
     def __post_init__(self) -> None:
         for name in (
@@ -137,6 +142,24 @@ class MoleculeModel:
             parse_pmf(dict(self.unit_stutter_pmf), "unit_stutter_pmf", run_len=10**9)
             if any(k == 0 for k, _ in self.unit_stutter_pmf):
                 raise ValueError("unit_stutter_pmf must not contain 0 units")
+        if (
+            isinstance(self.unit_stutter_interior_margin, bool)
+            or not isinstance(self.unit_stutter_interior_margin, int)
+            or self.unit_stutter_interior_margin < 0
+        ):
+            raise ValueError(
+                "unit_stutter_interior_margin must be an integer >= 0, "
+                f"got {self.unit_stutter_interior_margin!r}"
+            )
+        if not isinstance(self.unit_stutter_skip_noncanonical, bool):
+            raise ValueError(
+                "unit_stutter_skip_noncanonical must be a boolean, "
+                f"got {self.unit_stutter_skip_noncanonical!r}"
+            )
+        if self.chimera_mode not in _CHIMERA_MODES:
+            raise ValueError(
+                f"chimera_mode must be one of {_CHIMERA_MODES}, got {self.chimera_mode!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> MoleculeModel:
@@ -277,14 +300,40 @@ def _smear(seq: str, model: MoleculeModel, rng: random.Random) -> tuple[str, str
     return seq[:start] + seq[resume:], f"deletion:{start}-{resume}"
 
 
-def _chimera(first: str, second: str, rng: random.Random) -> tuple[str, str]:
+def _chimera(
+    first: str,
+    second: str,
+    rng: random.Random,
+    *,
+    mode: str = "fraction",
+    bounds_first: Sequence[int] | None = None,
+    bounds_second: Sequence[int] | None = None,
+) -> tuple[str, str]:
     frac = rng.uniform(0.1, 0.9)
-    cut_a, cut_b = int(frac * len(first)), int(frac * len(second))
+    if (
+        mode == "unit_boundary"
+        and bounds_first is not None
+        and bounds_second is not None
+        and len(bounds_first) >= 3
+        and len(bounds_second) >= 3
+    ):
+        idx_a = max(1, min(len(bounds_first) - 2, round(frac * (len(bounds_first) - 1))))
+        idx_b = max(1, min(len(bounds_second) - 2, round(frac * (len(bounds_second) - 1))))
+        cut_a, cut_b = bounds_first[idx_a], bounds_second[idx_b]
+    else:
+        cut_a, cut_b = int(frac * len(first)), int(frac * len(second))
     return first[:cut_a] + second[cut_b:], f"junction:{cut_a}|{cut_b}"
 
 
 def _choose_product(
-    amplicon: str, partner: str | None, model: MoleculeModel, rng: random.Random
+    amplicon: str,
+    partner: str | None,
+    model: MoleculeModel,
+    rng: random.Random,
+    *,
+    bounds_self: Sequence[int] | None = None,
+    bounds_partner: Sequence[int] | None = None,
+    partner_picker: Callable[[], tuple[str | None, Sequence[int] | None]] | None = None,
 ) -> tuple[str, str, str]:
     """Pick the PCR product kind for one molecule slot; returns (kind, seq, detail)."""
     draw = rng.random()
@@ -293,9 +342,18 @@ def _choose_product(
         return "smear", seq, detail
     draw -= model.smear_rate
     if draw < model.chimera_rate:
+        if partner_picker is not None:
+            partner, bounds_partner = partner_picker()
         if partner is None:  # chimeras need two haplotypes; the slot stays full-length
             return "full", amplicon, ""
-        seq, detail = _chimera(amplicon, partner, rng)
+        seq, detail = _chimera(
+            amplicon,
+            partner,
+            rng,
+            mode=model.chimera_mode,
+            bounds_first=bounds_self,
+            bounds_second=bounds_partner,
+        )
         return "chimera", seq, detail
     draw -= model.chimera_rate
     if draw < model.concatemer_rate:
@@ -303,8 +361,27 @@ def _choose_product(
     return "full", amplicon, ""
 
 
+def _canonical_unit_flags(
+    seq: str, bounds: Sequence[int], canonical_repeats: Collection[str] | None
+) -> tuple[bool, ...]:
+    n_units = len(bounds) - 1
+    if n_units <= 0:
+        return ()
+    if canonical_repeats is not None:
+        return tuple(
+            seq[bounds[u] : bounds[u + 1]].upper() in canonical_repeats for u in range(n_units)
+        )
+    lengths = [bounds[u + 1] - bounds[u] for u in range(n_units)]
+    modal_len = max(set(lengths), key=lengths.count)
+    return tuple(length == modal_len for length in lengths)
+
+
 def _unit_stutter(
-    seq: str, bounds: Sequence[int], model: MoleculeModel, rng: random.Random
+    seq: str,
+    bounds: Sequence[int],
+    model: MoleculeModel,
+    rng: random.Random,
+    canonical_flags: Sequence[bool] | None = None,
 ) -> tuple[str, str] | None:
     """Delete or duplicate k whole VNTR units (``bounds``: unit starts plus the VNTR end)."""
     n_units = len(bounds) - 1
@@ -312,10 +389,29 @@ def _unit_stutter(
         return None
     units, weights = zip(*model.unit_stutter_pmf, strict=True)
     k = rng.choices(units, weights=weights)[0]
-    if abs(k) >= n_units:  # keep at least one unit
+    abs_k = abs(k)
+    if abs_k >= n_units:  # keep at least one unit
         return None
-    i = rng.randrange(n_units - abs(k) + 1)
-    a, b = bounds[i], bounds[i + abs(k)]
+    margin = model.unit_stutter_interior_margin
+    if margin == 0 and not model.unit_stutter_skip_noncanonical:
+        i = rng.randrange(n_units - abs_k + 1)
+    else:
+        lo, hi = margin, n_units - abs_k - margin
+        if lo > hi:
+            return None
+        if model.unit_stutter_skip_noncanonical:
+            flags = (
+                canonical_flags
+                if canonical_flags is not None
+                else _canonical_unit_flags(seq, bounds, None)
+            )
+            candidates = [idx for idx in range(lo, hi + 1) if all(flags[idx : idx + abs_k])]
+            if not candidates:
+                return None
+            i = rng.choice(candidates)
+        else:
+            i = rng.randrange(lo, hi + 1)
+    a, b = bounds[i], bounds[i + abs_k]
     seq = seq[:a] + seq[b:] if k < 0 else seq[:b] + seq[a:b] + seq[b:]
     return seq, f"unit_stutter:{k:+d}:{a}-{b}"
 
@@ -332,6 +428,7 @@ def iter_amplicon_molecules(
     *,
     offtarget_sources: Sequence[SourceInterval] = (),
     unit_bounds: Sequence[Sequence[int]] = (),
+    canonical_repeats: Collection[str] | None = None,
 ) -> Iterator[Molecule]:
     """Stream PCR amplicon molecules in deterministic order (see :func:`build_amplicon_molecules`)."""
     if len(amplicons) != len(counts):
@@ -341,6 +438,15 @@ def iter_amplicon_molecules(
         raise ValueError("offtarget_sources are required when offtarget_frac > 0")
     if model.unit_stutter_rate and len(unit_bounds) != len(amplicons):
         raise ValueError("unit_bounds are required per amplicon when unit_stutter_rate > 0")
+    if (
+        model.chimera_mode == "unit_boundary"
+        and model.chimera_rate
+        and len(amplicons) >= 2
+        and len(unit_bounds) != len(amplicons)
+    ):
+        raise ValueError(
+            "unit_bounds are required per amplicon when chimera_mode == 'unit_boundary'"
+        )
 
     def _generate() -> Iterator[Molecule]:
         amp_runs = (
@@ -348,15 +454,59 @@ def iter_amplicon_molecules(
             if model.stutter is not None
             else None
         )
+        canonical_set = (
+            frozenset(r.upper() for r in canonical_repeats)
+            if canonical_repeats is not None
+            else None
+        )
+        canonical_flags_per_hap = (
+            [
+                _canonical_unit_flags(amp, bounds, canonical_set)
+                for amp, bounds in zip(amplicons, unit_bounds, strict=True)
+            ]
+            if model.unit_stutter_rate and model.unit_stutter_skip_noncanonical
+            else None
+        )
+        n_haps = len(amplicons)
         mol_id = 0
         for hap_index, (amplicon, count) in enumerate(zip(amplicons, counts, strict=True), start=1):
-            partner = amplicons[1 - (hap_index - 1)] if len(amplicons) == 2 else None
-            full_runs = amp_runs[hap_index - 1] if amp_runs is not None else None
+            idx = hap_index - 1
+            bounds_self = unit_bounds[idx] if unit_bounds else None
+            partner: str | None = None
+            bounds_partner: Sequence[int] | None = None
+            partner_picker: Callable[[], tuple[str | None, Sequence[int] | None]] | None = None
+            if n_haps == 2:
+                other = 1 - idx
+                partner = amplicons[other]
+                bounds_partner = unit_bounds[other] if unit_bounds else None
+            elif n_haps > 2:
+                other_indices = [j for j in range(n_haps) if j != idx and counts[j] > 0]
+                if other_indices:
+                    other_weights = [counts[j] for j in other_indices]
+
+                    def _pick(
+                        choices: list[int] = other_indices,
+                        weights: list[int] = other_weights,
+                    ) -> tuple[str | None, Sequence[int] | None]:
+                        chosen = rng.choices(choices, weights=weights)[0]
+                        return amplicons[chosen], (unit_bounds[chosen] if unit_bounds else None)
+
+                    partner_picker = _pick
+            full_runs = amp_runs[idx] if amp_runs is not None else None
+            c_flags = canonical_flags_per_hap[idx] if canonical_flags_per_hap is not None else None
             for _ in range(count):
                 mol_id += 1
-                kind, seq, detail = _choose_product(amplicon, partner, model, rng)
+                kind, seq, detail = _choose_product(
+                    amplicon,
+                    partner,
+                    model,
+                    rng,
+                    bounds_self=bounds_self,
+                    bounds_partner=bounds_partner,
+                    partner_picker=partner_picker,
+                )
                 if kind == "full" and model.unit_stutter_rate:
-                    slipped = _unit_stutter(amplicon, unit_bounds[hap_index - 1], model, rng)
+                    slipped = _unit_stutter(amplicon, unit_bounds[idx], model, rng, c_flags)
                     if slipped:
                         kind, (seq, detail) = "smear", slipped
                 yield _finish(
@@ -396,19 +546,20 @@ def build_amplicon_molecules(
     *,
     offtarget_sources: Sequence[SourceInterval] = (),
     unit_bounds: Sequence[Sequence[int]] = (),
+    canonical_repeats: Collection[str] | None = None,
 ) -> list[Molecule]:
     """Build PCR amplicon molecules: ``counts[i]`` per haplotype plus artefacts.
 
-    Each full-length slot becomes a smear, chimera (only with two haplotypes) or
-    concatemer product with the configured probabilities. A slot left full-length
-    then slips by whole repeat units with ``unit_stutter_rate`` per unit; it needs
-    ``unit_bounds[i]``, the VNTR unit boundaries of amplicon ``i``. Stutter products
-    have kind ``smear`` (an off-peak product of one parent) and detail
-    ``unit_stutter:<k>:<a>-<b>``: units ``[a, b)`` deleted (k < 0) or duplicated
-    (k > 0) in amplicon coordinates. Off-target products
-    are added on top (``offtarget_frac`` of the final total). Each is cut from
-    one of ``offtarget_sources`` (chosen weighted by length), so it never
-    crosses an interval end, and records that haplotype and its coordinates.
+    Each full-length slot becomes a smear, chimera (with two or more haplotypes)
+    or concatemer product with the configured probabilities. A slot left
+    full-length then slips by whole repeat units with ``unit_stutter_rate`` per
+    unit; it needs ``unit_bounds[i]``, the VNTR unit boundaries of amplicon ``i``.
+    Stutter products have kind ``smear`` (an off-peak product of one parent) and
+    detail ``unit_stutter:<k>:<a>-<b>``: units ``[a, b)`` deleted (k < 0) or
+    duplicated (k > 0) in amplicon coordinates. Off-target products are added on
+    top (``offtarget_frac`` of the final total). Each is cut from one of
+    ``offtarget_sources`` (chosen weighted by length), so it never crosses an
+    interval end, and records that haplotype and its coordinates.
     """
     return list(
         iter_amplicon_molecules(
@@ -418,6 +569,7 @@ def build_amplicon_molecules(
             rng,
             offtarget_sources=offtarget_sources,
             unit_bounds=unit_bounds,
+            canonical_repeats=canonical_repeats,
         )
     )
 
@@ -429,16 +581,30 @@ def iter_fragment_molecules(
     length_sigma: float,
     model: MoleculeModel,
     rng: random.Random,
+    *,
+    allele_weights: Sequence[float] | None = None,
 ) -> Iterator[Molecule]:
     """Stream genomic fragment molecules in deterministic order."""
     if not sources or n_molecules < 0 or length_median <= 0 or length_sigma <= 0:
         raise ValueError("sources must be non-empty and length parameters positive")
+    validated_weights: list[float] | None = None
+    if allele_weights is not None:
+        from .pcr_bias import validate_allele_weights
+
+        validated_weights = validate_allele_weights(allele_weights, len(sources))
 
     def _generate() -> Iterator[Molecule]:
         hap_ids = range(1, len(sources) + 1)
         for mol_id in range(1, n_molecules + 1):
             length = _lognormal_length(length_median, length_sigma, rng)
-            weights = [len(s) + length - 1 for s in sources]
+            weights: Sequence[float]
+            if validated_weights is None:
+                weights = [len(s) + length - 1 for s in sources]
+            else:
+                weights = [
+                    (len(s) + length - 1) * w
+                    for s, w in zip(sources, validated_weights, strict=True)
+                ]
             hap = rng.choices(hap_ids, weights=weights)[0]
             source = sources[hap - 1]
             offset = rng.randrange(-(length - 1), len(source))
@@ -455,16 +621,26 @@ def build_fragment_molecules(
     length_sigma: float,
     model: MoleculeModel,
     rng: random.Random,
+    *,
+    allele_weights: Sequence[float] | None = None,
 ) -> list[Molecule]:
     """Sample genomic fragments: log-normal length, uniform coverage across haplotypes.
 
     A fragment of length L starts uniformly in ``[-(L - 1), len(source))`` and is
     clipped to the source, as if the source were a window of a longer genome.
-    The source is picked with weight ``len(source) + L - 1`` (its number of start
-    positions), so every base of every haplotype is equally likely to be covered:
-    flanks, VNTR and both alleles are sampled evenly regardless of allele length.
+    The source is picked with weight ``len(source) + L - 1`` (optionally scaled
+    by ``allele_weights`` for mosaic/unbalanced mixtures), so every base of every
+    haplotype is covered proportionally to its weight regardless of allele length.
     Fragments overlapping a source end are shorter.
     """
     return list(
-        iter_fragment_molecules(sources, n_molecules, length_median, length_sigma, model, rng)
+        iter_fragment_molecules(
+            sources,
+            n_molecules,
+            length_median,
+            length_sigma,
+            model,
+            rng,
+            allele_weights=allele_weights,
+        )
     )

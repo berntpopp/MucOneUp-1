@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import random
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -73,17 +74,18 @@ def extract_and_prepare_amplicons(
     pcr_bias_config: dict[str, Any] | None = None,
     seed: int | None = None,
     generate_templates: bool = True,
+    allele_weights: Sequence[float] | None = None,
 ) -> AmpliconPrep:
     """Extract amplicons and prepare template FASTAs for simulation.
 
     Stages:
     1. Parse input FASTA once and detect ploidy
     2. Extract amplicon via primer binding sites
-    3. Compute PCR bias coverage split (diploid only)
+    3. Compute PCR bias coverage split (diploid or weighted multi-haplotype)
     4. Generate template FASTAs (N copies per allele) when ``generate_templates`` is True
 
     Args:
-        input_fa: Path to input FASTA (haploid or diploid).
+        input_fa: Path to input FASTA (haploid, diploid, or multi-haplotype with allele_weights).
         forward_primer: Forward primer sequence.
         reverse_primer: Reverse primer sequence.
         total_coverage: Total number of template molecules.
@@ -93,6 +95,9 @@ def extract_and_prepare_amplicons(
         seed: Random seed for reproducibility.
         generate_templates: When False, skip writing ``amplicon_hap*.fa`` and
             ``template_hap*.fa`` (unused by truth-tracked/empirical paths).
+        allele_weights: Optional per-haplotype starting molar weights (e.g.
+            ``[0.5, 0.35, 0.15]`` for mosaicism). When None, the exact legacy
+            haploid/diploid split is preserved.
 
     Returns:
         AmpliconPrep with template paths, coverage per allele, etc.
@@ -112,14 +117,17 @@ def extract_and_prepare_amplicons(
         raise ValidationError(f"Failed to parse FASTA file {input_path}: {e}") from e
     if not records:
         raise ValidationError(f"FASTA file is empty: {input_path}")
-    if len(records) > 2:
+    if len(records) > 2 and allele_weights is None:
         raise ValidationError(
-            f"Reference {input_fa} has {len(records)} sequences, but maximum 2 allowed"
+            f"Reference {input_fa} has {len(records)} sequences, but maximum 2 allowed "
+            "(provide allele_weights for multi-haplotype/mosaic mixtures)"
         )
 
     diploid = len(records) == 2
     haplotype_sequences = [str(rec.seq) for rec in records]
-    if diploid:
+    if len(records) > 2:
+        logging.info("STAGE 1: Loaded %d haplotypes for weighted mixture", len(records))
+    elif diploid:
         logging.info("STAGE 1: Loaded 2 haplotypes from diploid reference")
     else:
         logging.info("STAGE 1: Haploid reference loaded")
@@ -143,7 +151,18 @@ def extract_and_prepare_amplicons(
     # STAGE 3: PCR bias coverage split
     pcr_model = PCRBiasModel.from_config(pcr_bias_config or {})
 
-    if diploid:
+    if allele_weights is not None:
+        logging.info(
+            "STAGE 3: Computing weighted PCR bias coverage split (%d alleles)", len(records)
+        )
+        allele_counts = pcr_model.compute_multi_allele_split(
+            total_coverage,
+            [r.length for r in amplicon_results],
+            allele_weights=allele_weights,
+            seed=seed,
+        )
+        logging.info("  Weighted coverage split: %s (total=%d)", allele_counts, total_coverage)
+    elif diploid:
         if total_coverage < 2:
             raise ValueError(
                 f"Diploid amplicon simulation requires total_coverage >= 2, got {total_coverage}"
@@ -282,17 +301,31 @@ def simulate_truth_tracked_amplicons(
 ) -> int:
     """Build amplicon molecules for ``prep`` and simulate reads with per-read truth.
 
-    ``config`` locates the VNTR repeat units; it is required for unit stutter.
+    ``config`` locates the VNTR repeat units; it is required for unit stutter
+    and unit-boundary chimeras.
     """
     offtarget_sources = (
         offtarget_intervals(prep.haplotype_sequences, prep.amplicon_sequences)
         if model.offtarget_frac
         else ()
     )
+    needs_bounds = bool(
+        model.unit_stutter_rate
+        or (
+            model.chimera_mode == "unit_boundary"
+            and model.chimera_rate
+            and len(prep.amplicon_sequences) >= 2
+        )
+    )
     unit_bounds = (
         vntr_unit_bounds(prep.haplotype_sequences, prep.amplicon_sequences, config or {})
-        if model.unit_stutter_rate
+        if needs_bounds
         else ()
+    )
+    canonical_repeats = (
+        {s.upper() for s in (config or {}).get("repeats", {}).values()}
+        if model.unit_stutter_skip_noncanonical and (config or {}).get("repeats")
+        else None
     )
     if isinstance(sequencer, EmpiricalSequencer):
         stream = iter_amplicon_molecules(
@@ -302,6 +335,7 @@ def simulate_truth_tracked_amplicons(
             random.Random(seed),
             offtarget_sources=offtarget_sources,
             unit_bounds=unit_bounds,
+            canonical_repeats=canonical_repeats,
         )
         return simulate_molecule_reads(
             stream, sequencer, work_dir, out_fastq, truth_tsv, base, seed
@@ -313,6 +347,7 @@ def simulate_truth_tracked_amplicons(
         random.Random(seed),
         offtarget_sources=offtarget_sources,
         unit_bounds=unit_bounds,
+        canonical_repeats=canonical_repeats,
     )
     logging.info("Truth-tracked amplicon simulation: %d molecules", len(molecules))
     return simulate_molecule_reads(molecules, sequencer, work_dir, out_fastq, truth_tsv, base, seed)

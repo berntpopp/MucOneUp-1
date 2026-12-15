@@ -148,6 +148,32 @@ class TestExtractAndPrepare:
         assert prep.allele_coverages == expected_coverages
         assert sum(prep.allele_coverages) == 3
 
+    def test_three_haplotype_mosaic_with_allele_weights(self, tmp_path, muc1_primers):
+        """3-haplotype FASTA succeeds when allele_weights are supplied (mosaic VAF testing)."""
+        from Bio.Seq import Seq
+
+        from muc_one_up.read_simulator.amplicon_common import extract_and_prepare_amplicons
+
+        fwd = muc1_primers["forward"]
+        rev_rc = str(Seq(muc1_primers["reverse"]).reverse_complement())
+        seqs = ["N" * 50 + fwd + ("ACGT" * n) + rev_rc + "N" * 50 for n in (400, 400, 400)]
+        fasta = tmp_path / "mosaic_triploid.fa"
+        fasta.write_text("".join(f">hap{i}\n{s}\n" for i, s in enumerate(seqs, 1)))
+
+        prep = extract_and_prepare_amplicons(
+            input_fa=str(fasta),
+            forward_primer=fwd,
+            reverse_primer=muc1_primers["reverse"],
+            total_coverage=1000,
+            work_dir=tmp_path,
+            pcr_bias_config={"preset": "no_bias"},
+            generate_templates=False,
+            allele_weights=[0.5, 0.35, 0.15],
+        )
+        assert prep.allele_coverages == [500, 350, 150]
+        assert len(prep.amplicon_sequences) == 3
+        assert prep.allele_templates == []
+
 
 class TestTruthTrackedHelpers:
     """Shared truth-tracked helpers used by both amplicon pipelines (#100, #103)."""
@@ -231,6 +257,52 @@ class TestTruthTrackedHelpers:
 
         got = offtarget_intervals(["AACCGGT", "TTCCGG"], ["CCGG", "CCGG"])
         assert [(i.hap, i.start, i.seq) for i in got] == [(1, 0, "AA"), (1, 6, "T"), (2, 0, "TT")]
+
+    def test_v5_options_pass_bounds_and_canonical_repeats(self, tmp_path):
+        from unittest.mock import patch
+
+        from muc_one_up.read_simulator.amplicon_common import (
+            AmpliconPrep,
+            simulate_truth_tracked_amplicons,
+        )
+        from muc_one_up.read_simulator.molecule_pipeline import PbsimRun
+        from muc_one_up.read_simulator.molecules import MoleculeModel
+
+        a, b = "A" * 59 + "C", "G" * 59 + "T"
+        mut = b + "C"  # 61-bp non-canonical mutated unit
+        cfg = {"repeats": {"a": a, "b": b}, "constants": {"left": "TTTT", "right": "TTTT"}}
+        h1 = "TTTT" + a + b + mut + a + b + a + "TTTT"
+        h2 = "TTTT" + b + a + b + a + b + a + b + a + "TTTT"
+        prep = AmpliconPrep(
+            allele_templates=[],
+            allele_coverages=[40, 40],
+            output_dir=tmp_path,
+            output_base="v5",
+            is_diploid=True,
+            amplicon_sequences=[h1[2:-2], h2[2:-2]],
+            haplotype_sequences=[h1, h2],
+        )
+        model = MoleculeModel(
+            chimera_rate=0.5,
+            chimera_mode="unit_boundary",
+            unit_stutter_rate=0.1,
+            unit_stutter_pmf=((-1, 1.0),),
+            unit_stutter_interior_margin=1,
+            unit_stutter_skip_noncanonical=True,
+        )
+        run = PbsimRun("pbsim", "samtools", "qshmm", "m.model")
+        with patch("muc_one_up.read_simulator.amplicon_common.simulate_molecule_reads") as sim:
+            sim.return_value = 80
+            simulate_truth_tracked_amplicons(
+                prep, model, run, tmp_path, tmp_path / "o.fq", tmp_path / "t.tsv.gz", "v5", 5, cfg
+            )
+        mols = sim.call_args.args[0]
+        slipped_h1 = [m for m in mols if m.hap == 1 and m.detail.startswith("unit_stutter:")]
+        chims = [m for m in mols if m.kind == "chimera"]
+        assert slipped_h1 and chims
+        # Every slipped h1 read preserves the mutated unit and both terminal units
+        assert all(mut in m.seq for m in slipped_h1)
+        assert all(m.seq.startswith("TT" + a) and m.seq.endswith(a + "TT") for m in slipped_h1)
 
 
 class TestParseExpectedProductRange:
