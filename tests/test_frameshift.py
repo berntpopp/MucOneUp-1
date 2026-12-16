@@ -606,13 +606,12 @@ def test_non_muc1_fasta_emits_no_fabricated_exon2_frameshift(
 
 
 def test_sweep_mutation_positions_works_with_mutated_structure_file(tmp_path: Path) -> None:
-    """A structure file carrying a '# mutation:' header must not conflict with --sweep-mutation-positions."""
+    """Sweeping a mutated structure file with '# mutation:' and 'Xm' must clear stale markers."""
+    hap1_units = ["1", "2", "3", "4", "5"] + ["X"] * 4 + ["Xm"] + ["X"] * 10 + ["6", "7", "8", "9"]
     struct_file = tmp_path / "mutated.vntr_structure.txt"
     struct_file.write_text(
         "# mutation: dupC targets: 1,10\n"
-        "haplotype_1\t"
-        + "-".join(["1", "2", "3", "4", "5"] + ["X"] * 15 + ["6", "7", "8", "9"])
-        + "\n"
+        "haplotype_1\t" + "-".join(hap1_units) + "\n"
         "haplotype_2\t"
         + "-".join(["1", "2", "3", "4", "5"] + ["X"] * 12 + ["6", "7", "8", "9"])
         + "\n",
@@ -631,6 +630,7 @@ def test_sweep_mutation_positions_works_with_mutated_structure_file(tmp_path: Pa
             "dupC",
             "--sweep-mutation-positions",
             "8,12",
+            "--output-structure",
             "--out-base",
             "ss",
             "--out-dir",
@@ -640,3 +640,129 @@ def test_sweep_mutation_positions_works_with_mutated_structure_file(tmp_path: Pa
     assert res.exit_code == 0, res.output
     summary = json.loads((out_dir / "ss.sweep_summary.json").read_text(encoding="utf-8"))
     assert [p["frameshift_repeat_index"] for p in summary["positions"]] == [8, 12]
+
+    # Verify stale Xm at repeat 10 did NOT leak into simulation_stats.json or vntr_structure.txt
+    for sim_idx, target_rep in ((1, 8), (2, 12)):
+        stats = json.loads(
+            (out_dir / f"ss.{sim_idx:03d}.simulation_stats.json").read_text(encoding="utf-8")
+        )
+        hap1_stats = stats["haplotype_statistics"][0]
+        assert hap1_stats["mutant_repeat_count"] == 1
+        assert hap1_stats["mutation_details"] == [{"position": target_rep, "repeat": "X"}]
+        struct_txt = (out_dir / f"ss.{sim_idx:03d}.vntr_structure.txt").read_text(encoding="utf-8")
+        hap1_line = next(line for line in struct_txt.splitlines() if line.startswith("haplotype_1"))
+        tokens = hap1_line.split("\t")[1].split("-")
+        assert tokens.count("Xm") == 1
+        assert tokens[target_rep - 1] == "Xm"
+
+
+def test_left_trimmed_wt_fasta_rejected_by_left_flank_guard(
+    full_config: dict, tmp_path: Path
+) -> None:
+    """A 59-bp left-trimmed WT haplotype must NOT emit false-positive MUC1-fs stats."""
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+    wt = _build_uniform_x_haplotype(full_config, n_repeats=30)
+    wt_vntr = wt.sequence[len(left) : len(wt.sequence) - len(right)]
+    trimmed_seq = left[59:] + wt_vntr + right
+    fa = tmp_path / "trimmed_wt.fa"
+    fa.write_text(f">trimmed_wt\n{trimmed_seq}\n", encoding="utf-8")
+
+    run_orf_analysis_standalone(
+        input_fasta=str(fa),
+        out_dir=str(tmp_path),
+        out_base="trimmed_wt",
+        orf_min_aa=100,
+        left_const=left,
+        right_const=right,
+        toxic_config=full_config["toxic_protein_detection"],
+        repeats_dict=full_config["repeats"],
+    )
+    assert not (tmp_path / "trimmed_wt.muc1_fs_stats.json").exists()
+    orf_stats = json.loads((tmp_path / "trimmed_wt.orf_stats.json").read_text(encoding="utf-8"))
+    assert all("exon2_frameshift" not in m for m in orf_stats.values())
+
+
+def test_orf_stats_attaches_exon2_frameshift_only_to_forward_vntr_orfs(
+    full_config: dict, tmp_path: Path
+) -> None:
+    """Without orf_aa_prefix, flanking and reverse-strand ORFs must not receive exon2_frameshift."""
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+    mut_hr = _build_uniform_x_haplotype(full_config, n_repeats=30, mut_pos=15, mut_name="dupC")
+    wt_hr = _build_uniform_x_haplotype(full_config, n_repeats=25)
+    fa = tmp_path / "diploid_all_orfs.fa"
+    fa.write_text(f">hap1\n{mut_hr.sequence}\n>hap2\n{wt_hr.sequence}\n", encoding="utf-8")
+
+    run_orf_analysis_standalone(
+        input_fasta=str(fa),
+        out_dir=str(tmp_path),
+        out_base="all_orfs",
+        orf_min_aa=100,
+        orf_aa_prefix=None,
+        left_const=left,
+        right_const=right,
+        toxic_config=full_config["toxic_protein_detection"],
+        repeats_dict=full_config["repeats"],
+    )
+    orf_stats = json.loads((tmp_path / "all_orfs.orf_stats.json").read_text(encoding="utf-8"))
+    rev_orfs = {k: v for k, v in orf_stats.items() if "(-)" in k}
+    tagged_orfs = {k: v for k, v in orf_stats.items() if "exon2_frameshift" in v}
+    assert rev_orfs, "expected reverse-strand ORFs when orf_aa_prefix is None"
+    assert all("exon2_frameshift" not in v for v in rev_orfs.values())
+    # Only forward VNTR-overlapping ORFs are tagged, never distant flanking ORFs
+    assert tagged_orfs and len(tagged_orfs) < len(orf_stats)
+    assert all("(+)" in k for k in tagged_orfs)
+    assert any(
+        v["toxic_flag"] == 1.0 and v["exon2_frameshift"]["produces_muc1_fs"]
+        for v in tagged_orfs.values()
+    )
+
+
+def test_dp_tail_never_splits_through_unreachable_canonical_anchor(full_config: dict) -> None:
+    """1-2-3-4-5 + X_snp5 + X_dupC (421 bp) must not split tail at shifted Repeat 7 (+42)."""
+    from itertools import pairwise
+
+    from muc_one_up.analysis.frameshift import segment_vntr_unit_bounds
+
+    repeats = full_config["repeats"]
+    repeat_seqs = {s.upper() for s in repeats.values()}
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+
+    x_seq = repeats["X"].upper()
+    alt = "T" if x_seq[5] != "T" else "A"
+    x_snp5 = x_seq[:5] + alt + x_seq[6:]
+    hr_x = HaplotypeResult(left + x_seq + right, [RepeatUnit("X")])
+    x_dupc_full = apply_mutations(full_config, [hr_x], "dupC", [MutationTarget(1, 1)])[0][
+        0
+    ].sequence
+    x_dupc = x_dupc_full[len(left) : len(x_dupc_full) - len(right)]
+
+    vntr = "".join(repeats[s] for s in ["1", "2", "3", "4", "5"]) + x_snp5 + x_dupc
+    bounds = segment_vntr_unit_bounds(vntr, repeat_seqs, unit_len=60)
+    assert [b - a for a, b in pairwise(bounds)] == [60, 60, 60, 60, 60, 121]
+
+
+def test_closest_canonical_repeat_handles_cooccurring_snp_and_dupc(full_config: dict) -> None:
+    """Co-occurring SNP at pos 5 + dupC in X must still resolve WT repeat X, not '5'."""
+    repeats = full_config["repeats"]
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+
+    dupc = _build_uniform_x_haplotype(full_config, n_repeats=16, mut_pos=8, mut_name="dupC")
+    vntr = dupc.sequence[len(left) : len(dupc.sequence) - len(right)]
+    snp_offset = 7 * 60 + 5
+    alt = "T" if vntr[snp_offset] != "T" else "A"
+    vntr_snp_dupc = vntr[:snp_offset] + alt + vntr[snp_offset + 1 :]
+
+    r_chain = analyze_exon2_frameshift(
+        vntr_snp_dupc,
+        right,
+        repeat_chain=dupc.chain,
+        repeat_lengths=dupc._repeat_lengths,
+        repeats_dict=repeats,
+    )
+    r_fasta = analyze_exon2_frameshift(vntr_snp_dupc, right, repeats_dict=repeats)
+    assert r_fasta.frameshift_repeat_index == r_chain.frameshift_repeat_index == 8
+    assert r_fasta.muc1_fs_vntr_aa == r_chain.muc1_fs_vntr_aa

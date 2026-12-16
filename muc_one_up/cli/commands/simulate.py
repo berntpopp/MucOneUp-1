@@ -210,7 +210,7 @@ def simulate(ctx, **kwargs):
                 cloned_results = [
                     HaplotypeResult(
                         hr.sequence,
-                        [RepeatUnit(ru.symbol, ru.mutated) for ru in hr.chain],
+                        [RepeatUnit(ru.symbol) for ru in hr.chain],
                         list(hr._repeat_lengths) if hr._repeat_lengths is not None else None,
                     )
                     for hr in base_results

@@ -105,7 +105,7 @@ def segment_vntr_unit_bounds(vntr_seq: str, repeat_seqs: set[str], unit_len: int
             j = canon_starts[idx]
             if stop_pos is not None and j >= stop_pos:
                 break
-            if j in dp:
+            if j in dp and (j + unit_len) in dp:
                 if stop_pos is None:
                     stop_pos = j + unit_len + half_unit
                 gap_len = j - pos
@@ -143,8 +143,8 @@ def segment_vntr_unit_bounds(vntr_seq: str, repeat_seqs: set[str], unit_len: int
 
 
 def _closest_canonical_repeat(mut_unit: str, repeats_dict: Mapping[str, str]) -> str:
-    """Infer the closest canonical repeat to ``mut_unit`` by ``(lcp + lcs, lcp)``."""
-    best_key = (-1, -1)
+    """Infer the closest canonical repeat to ``mut_unit`` by split-match + LCP/LCS."""
+    best_key = (-1, -1, -1)
     best_seq = ""
     m_len = len(mut_unit)
     for sym in sorted(repeats_dict):
@@ -158,7 +158,19 @@ def _closest_canonical_repeat(mut_unit: str, repeats_dict: Mapping[str, str]) ->
         rem = limit - lcp
         while lcs < rem and mut_unit[m_len - 1 - lcs] == cand[c_len - 1 - lcs]:
             lcs += 1
-        score = (lcp + lcs, lcp)
+        # Maximize total matching bases across a single indel split point k in [0..limit],
+        # handling co-occurring SNPs + indels inside the same repeat unit.
+        pfx_eq = [0] * (limit + 1)
+        for k in range(limit):
+            pfx_eq[k + 1] = pfx_eq[k] + (mut_unit[k] == cand[k])
+        sfx_eq = 0
+        best_split = pfx_eq[limit]
+        for k in range(limit - 1, -1, -1):
+            sfx_eq += mut_unit[m_len - (limit - k)] == cand[c_len - (limit - k)]
+            total = pfx_eq[k] + sfx_eq
+            if total > best_split:
+                best_split = total
+        score = (best_split, lcp + lcs, lcp)
         if score > best_key:
             best_key = score
             best_seq = cand

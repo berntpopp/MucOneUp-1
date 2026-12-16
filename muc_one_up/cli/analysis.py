@@ -375,23 +375,36 @@ def run_orf_analysis_standalone(
     predicted_orfs: list[SeqRecord] = []
     exon2_results: list[Exon2FrameshiftResult] = []
     exon2_record_ids: list[str] = []
+    vntr_orf_ids: set[str] = set()
     has_dna_flanks = _is_dna(left_const) and _is_dna(right_const)
     donor_end = EXON2_3P_LEN_BP + len(EXON2_SPLICE_DONOR)
+    left_check_len = min(len(left_const), 60) if (has_dna_flanks and left_const) else 0
+    expected_left_suffix = (
+        left_const[-left_check_len:].upper()
+        if (has_dna_flanks and left_const and left_check_len)
+        else ""
+    )
     expected_right_prefix = (
         right_const[:EXON2_3P_LEN_BP].upper() if (has_dna_flanks and right_const) else ""
     )
 
     for record in records:
         dna_seq = str(record.seq).upper()
+        record_vntr_span: tuple[int, int] | None = None
         if has_dna_flanks and left_const and right_const:
             left_len = len(left_const)
             right_len = len(right_const)
             if len(dna_seq) >= left_len + right_len:
-                right_seq = dna_seq[len(dna_seq) - right_len :]
-                # Validate genuine MUC1 Exon-2 boundary (Intron-2 GTGAGT splice donor and
-                # >=90% identity across the 324-bp Exon-2 3' coding flank) so unrelated
-                # >=20 kb FASTAs never receive fabricated MUC1-fs metrics.
-                if (
+                vntr_end = len(dna_seq) - right_len
+                left_window = dna_seq[left_len - left_check_len : left_len]
+                right_seq = dna_seq[vntr_end:]
+                # Validate both 5' left flank (>=90% over 60 bp immediately before VNTR)
+                # and 3' Exon-2 boundary (Intron-2 GTGAGT splice donor + >=90% over 324 bp)
+                # so left-trimmed WT or unrelated >=20 kb FASTAs never emit bogus MUC1-fs stats.
+                left_ok = left_check_len > 0 and sum(
+                    a == b for a, b in zip(left_window, expected_left_suffix, strict=True)
+                ) >= int(0.9 * left_check_len)
+                right_ok = (
                     len(right_seq) >= donor_end
                     and right_seq[EXON2_3P_LEN_BP:donor_end] == EXON2_SPLICE_DONOR
                     and len(expected_right_prefix) == EXON2_3P_LEN_BP
@@ -402,12 +415,14 @@ def run_orf_analysis_standalone(
                         )
                     )
                     >= int(0.9 * EXON2_3P_LEN_BP)
-                ):
-                    vntr_seq = dna_seq[left_len : len(dna_seq) - right_len]
+                )
+                if left_ok and right_ok:
+                    vntr_seq = dna_seq[left_len:vntr_end]
                     exon2_results.append(
                         analyze_exon2_frameshift(vntr_seq, right_seq, repeats_dict=repeats_dict)
                     )
                     exon2_record_ids.append(record.id)
+                    record_vntr_span = (left_len, vntr_end)
         try:
             orfs = find_orfs_in_memory(
                 seq=dna_seq,
@@ -436,6 +451,13 @@ def run_orf_analysis_standalone(
             if orf_aa_prefix and not peptide.startswith(orf_aa_prefix):
                 continue
             orf_id = f"{record.id}_ORF.{orf_count}"
+            if (
+                record_vntr_span is not None
+                and strand == "+"
+                and start < record_vntr_span[1]
+                and stop > record_vntr_span[0]
+            ):
+                vntr_orf_ids.add(orf_id)
             desc = f"[{start}-{stop}]({strand}) type:complete"
             predicted_orfs.append(SeqRecord(Seq(peptide), id=orf_id, description=desc))
 
@@ -475,8 +497,8 @@ def run_orf_analysis_standalone(
     if exon2_results:
         muc1_fs_summary = summarize_diploid_frameshift(exon2_results, record_ids=exon2_record_ids)
         # Keep orf_stats.json strictly a flat dict[orf_header, metrics] for backwards
-        # compatibility by attaching per-haplotype exon2_frameshift inside matching ORF
-        # records, and write the sample-level summary to a companion JSON file.
+        # compatibility by attaching per-haplotype exon2_frameshift only to forward-strand
+        # VNTR-overlapping ORFs, and write the sample-level summary to a companion JSON file.
         by_record = {
             rec_id: {
                 **res.to_dict(),
@@ -489,7 +511,7 @@ def run_orf_analysis_standalone(
             if not isinstance(metrics, dict):
                 continue
             token = orf_header.split(maxsplit=1)[0]
-            if "_ORF." in token:
+            if "_ORF." in token and token in vntr_orf_ids:
                 rec_id = token.rsplit("_ORF.", 1)[0]
                 if rec_id in by_record:
                     metrics["exon2_frameshift"] = by_record[rec_id]
