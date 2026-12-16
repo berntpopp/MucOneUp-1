@@ -19,10 +19,12 @@ from __future__ import annotations
 import math
 import random
 import re
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from typing import NamedTuple
 
+from . import pcr_branching
+from .pcr_branching import canonical_unit_flags as _canonical_unit_flags
 from .stutter import Pmf, StutterFallback, StutterTable, parse_pmf
 from .utils.sequence_utils import reverse_complement
 
@@ -42,8 +44,6 @@ __all__ = [
     "reverse_complement",
 ]
 
-_SMEAR_MAX_KEEP = 0.95  # smear products keep at most this fraction of the amplicon
-_CHIMERA_MODES = ("fraction", "unit_boundary")
 _HP_RUN_REGEX: dict[int, re.Pattern[str]] = {}
 
 
@@ -107,6 +107,12 @@ class MoleculeModel:
     unit_stutter_interior_margin: int = 0
     unit_stutter_skip_noncanonical: bool = False
     chimera_mode: str = "fraction"
+    # Opt-in Galton-Watson cycle-branching unit stutter (defaults keep "independent" untouched).
+    pcr_stutter_mode: str = "independent"
+    pcr_cycles: int = 25
+    pcr_cycle_efficiency: float = 0.9
+    pcr_initial_templates: int = 20
+    pcr_slip_rate_per_cycle: float = 0.0
 
     def __post_init__(self) -> None:
         for name in (
@@ -116,13 +122,16 @@ class MoleculeModel:
             "chimera_rate",
             "concatemer_rate",
             "unit_stutter_rate",
+            "pcr_cycle_efficiency",
+            "pcr_slip_rate_per_cycle",
         ):
             value = getattr(self, name)
-            if not 0.0 <= value <= 1.0:
+            if isinstance(value, bool) or not 0.0 <= value <= 1.0:
                 raise ValueError(f"{name} must be in [0, 1], got {value}")
-        if self.smear_min_keep > _SMEAR_MAX_KEEP:
+        if self.smear_min_keep > pcr_branching.SMEAR_MAX_KEEP:
             raise ValueError(
-                f"smear_min_keep must be in [0, {_SMEAR_MAX_KEEP}], got {self.smear_min_keep}"
+                f"smear_min_keep must be in [0, {pcr_branching.SMEAR_MAX_KEEP}], "
+                f"got {self.smear_min_keep}"
             )
         if not 0.0 <= self.offtarget_frac < 1.0:
             raise ValueError(f"offtarget_frac must be in [0, 1), got {self.offtarget_frac}")
@@ -142,23 +151,25 @@ class MoleculeModel:
             parse_pmf(dict(self.unit_stutter_pmf), "unit_stutter_pmf", run_len=10**9)
             if any(k == 0 for k, _ in self.unit_stutter_pmf):
                 raise ValueError("unit_stutter_pmf must not contain 0 units")
-        if (
-            isinstance(self.unit_stutter_interior_margin, bool)
-            or not isinstance(self.unit_stutter_interior_margin, int)
-            or self.unit_stutter_interior_margin < 0
-        ):
-            raise ValueError(
-                "unit_stutter_interior_margin must be an integer >= 0, "
-                f"got {self.unit_stutter_interior_margin!r}"
-            )
+        for int_name in ("unit_stutter_interior_margin", "pcr_cycles", "pcr_initial_templates"):
+            val = getattr(self, int_name)
+            min_val = 0 if int_name == "unit_stutter_interior_margin" else 1
+            if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                raise ValueError(f"{int_name} must be an integer >= {min_val}, got {val!r}")
         if not isinstance(self.unit_stutter_skip_noncanonical, bool):
             raise ValueError(
                 "unit_stutter_skip_noncanonical must be a boolean, "
                 f"got {self.unit_stutter_skip_noncanonical!r}"
             )
-        if self.chimera_mode not in _CHIMERA_MODES:
+        if self.chimera_mode not in pcr_branching.CHIMERA_MODES:
             raise ValueError(
-                f"chimera_mode must be one of {_CHIMERA_MODES}, got {self.chimera_mode!r}"
+                f"chimera_mode must be one of {pcr_branching.CHIMERA_MODES}, "
+                f"got {self.chimera_mode!r}"
+            )
+        if self.pcr_stutter_mode not in pcr_branching.PCR_STUTTER_MODES:
+            raise ValueError(
+                f"pcr_stutter_mode must be one of {pcr_branching.PCR_STUTTER_MODES}, "
+                f"got {self.pcr_stutter_mode!r}"
             )
 
     @classmethod
@@ -290,132 +301,6 @@ def _finish(
     return Molecule(mol_id, hap, kind, strand, seq, span[0], span[1], edits, detail)
 
 
-def _smear(seq: str, model: MoleculeModel, rng: random.Random) -> tuple[str, str]:
-    a, b = model.smear_junction_beta
-    start = int(rng.betavariate(a, b) * len(seq))
-    keep = rng.uniform(model.smear_min_keep, _SMEAR_MAX_KEEP)
-    min_bases = max(1, math.ceil(model.smear_min_keep * len(seq)))
-    deleted = min(round((1.0 - keep) * len(seq)), len(seq) - min_bases)
-    resume = min(len(seq), start + max(0, deleted))
-    return seq[:start] + seq[resume:], f"deletion:{start}-{resume}"
-
-
-def _chimera(
-    first: str,
-    second: str,
-    rng: random.Random,
-    *,
-    mode: str = "fraction",
-    bounds_first: Sequence[int] | None = None,
-    bounds_second: Sequence[int] | None = None,
-) -> tuple[str, str]:
-    frac = rng.uniform(0.1, 0.9)
-    if (
-        mode == "unit_boundary"
-        and bounds_first is not None
-        and bounds_second is not None
-        and len(bounds_first) >= 3
-        and len(bounds_second) >= 3
-    ):
-        idx_a = max(1, min(len(bounds_first) - 2, round(frac * (len(bounds_first) - 1))))
-        idx_b = max(1, min(len(bounds_second) - 2, round(frac * (len(bounds_second) - 1))))
-        cut_a, cut_b = bounds_first[idx_a], bounds_second[idx_b]
-    else:
-        cut_a, cut_b = int(frac * len(first)), int(frac * len(second))
-    return first[:cut_a] + second[cut_b:], f"junction:{cut_a}|{cut_b}"
-
-
-def _choose_product(
-    amplicon: str,
-    partner: str | None,
-    model: MoleculeModel,
-    rng: random.Random,
-    *,
-    bounds_self: Sequence[int] | None = None,
-    bounds_partner: Sequence[int] | None = None,
-    partner_picker: Callable[[], tuple[str | None, Sequence[int] | None]] | None = None,
-) -> tuple[str, str, str]:
-    """Pick the PCR product kind for one molecule slot; returns (kind, seq, detail)."""
-    draw = rng.random()
-    if draw < model.smear_rate:
-        seq, detail = _smear(amplicon, model, rng)
-        return "smear", seq, detail
-    draw -= model.smear_rate
-    if draw < model.chimera_rate:
-        if partner_picker is not None:
-            partner, bounds_partner = partner_picker()
-        if partner is None:  # chimeras need two haplotypes; the slot stays full-length
-            return "full", amplicon, ""
-        seq, detail = _chimera(
-            amplicon,
-            partner,
-            rng,
-            mode=model.chimera_mode,
-            bounds_first=bounds_self,
-            bounds_second=bounds_partner,
-        )
-        return "chimera", seq, detail
-    draw -= model.chimera_rate
-    if draw < model.concatemer_rate:
-        return "concatemer", amplicon + amplicon, ""
-    return "full", amplicon, ""
-
-
-def _canonical_unit_flags(
-    seq: str, bounds: Sequence[int], canonical_repeats: Collection[str] | None
-) -> tuple[bool, ...]:
-    n_units = len(bounds) - 1
-    if n_units <= 0:
-        return ()
-    if canonical_repeats is not None:
-        return tuple(
-            seq[bounds[u] : bounds[u + 1]].upper() in canonical_repeats for u in range(n_units)
-        )
-    lengths = [bounds[u + 1] - bounds[u] for u in range(n_units)]
-    modal_len = max(sorted(set(lengths)), key=lengths.count)
-    return tuple(length == modal_len for length in lengths)
-
-
-def _unit_stutter(
-    seq: str,
-    bounds: Sequence[int],
-    model: MoleculeModel,
-    rng: random.Random,
-    canonical_flags: Sequence[bool] | None = None,
-) -> tuple[str, str] | None:
-    """Delete or duplicate k whole VNTR units (``bounds``: unit starts plus the VNTR end)."""
-    n_units = len(bounds) - 1
-    if rng.random() >= model.unit_stutter_rate * n_units:
-        return None
-    units, weights = zip(*model.unit_stutter_pmf, strict=True)
-    k = rng.choices(units, weights=weights)[0]
-    abs_k = abs(k)
-    if abs_k >= n_units:  # keep at least one unit
-        return None
-    margin = model.unit_stutter_interior_margin
-    if margin == 0 and not model.unit_stutter_skip_noncanonical:
-        i = rng.randrange(n_units - abs_k + 1)
-    else:
-        lo, hi = margin, n_units - abs_k - margin
-        if lo > hi:
-            return None
-        if model.unit_stutter_skip_noncanonical:
-            flags = (
-                canonical_flags
-                if canonical_flags is not None
-                else _canonical_unit_flags(seq, bounds, None)
-            )
-            candidates = [idx for idx in range(lo, hi + 1) if all(flags[idx : idx + abs_k])]
-            if not candidates:
-                return None
-            i = rng.choice(candidates)
-        else:
-            i = rng.randrange(lo, hi + 1)
-    a, b = bounds[i], bounds[i + abs_k]
-    seq = seq[:a] + seq[b:] if k < 0 else seq[:b] + seq[a:b] + seq[b:]
-    return seq, f"unit_stutter:{k:+d}:{a}-{b}"
-
-
 def _lognormal_length(median: float, sigma: float, rng: random.Random) -> int:
     return max(1, round(rng.lognormvariate(math.log(median), sigma)))
 
@@ -436,8 +321,12 @@ def iter_amplicon_molecules(
     sources = [s for s in offtarget_sources if s.seq]
     if model.offtarget_frac and not sources:
         raise ValueError("offtarget_sources are required when offtarget_frac > 0")
-    if model.unit_stutter_rate and len(unit_bounds) != len(amplicons):
-        raise ValueError("unit_bounds are required per amplicon when unit_stutter_rate > 0")
+    needs_unit_bounds = bool(
+        model.unit_stutter_rate
+        or (model.pcr_stutter_mode == "cycle_branching" and model.pcr_slip_rate_per_cycle)
+    )
+    if needs_unit_bounds and len(unit_bounds) != len(amplicons):
+        raise ValueError("unit_bounds are required per amplicon when unit stutter is enabled")
     if (
         model.chimera_mode == "unit_boundary"
         and model.chimera_rate
@@ -464,52 +353,72 @@ def iter_amplicon_molecules(
                 _canonical_unit_flags(amp, bounds, canonical_set)
                 for amp, bounds in zip(amplicons, unit_bounds, strict=True)
             ]
-            if model.unit_stutter_rate and model.unit_stutter_skip_noncanonical
+            if needs_unit_bounds and model.unit_stutter_skip_noncanonical
             else None
         )
-        n_haps = len(amplicons)
         mol_id = 0
         for hap_index, (amplicon, count) in enumerate(zip(amplicons, counts, strict=True), start=1):
             idx = hap_index - 1
             bounds_self = unit_bounds[idx] if unit_bounds else None
-            partner: str | None = None
-            bounds_partner: Sequence[int] | None = None
-            partner_picker: Callable[[], tuple[str | None, Sequence[int] | None]] | None = None
-            if n_haps == 2:
-                other = 1 - idx
-                if counts[other] > 0:
-                    partner = amplicons[other]
-                    bounds_partner = unit_bounds[other] if unit_bounds else None
-            elif n_haps > 2:
-                other_indices = [j for j in range(n_haps) if j != idx and counts[j] > 0]
-                if other_indices:
-                    other_weights = [counts[j] for j in other_indices]
-
-                    def _pick(
-                        choices: list[int] = other_indices,
-                        weights: list[int] = other_weights,
-                    ) -> tuple[str | None, Sequence[int] | None]:
-                        chosen = rng.choices(choices, weights=weights)[0]
-                        return amplicons[chosen], (unit_bounds[chosen] if unit_bounds else None)
-
-                    partner_picker = _pick
+            partner, bounds_partner, partner_picker = pcr_branching.select_chimera_partner(
+                idx, amplicons, counts, unit_bounds, rng
+            )
             full_runs = amp_runs[idx] if amp_runs is not None else None
             c_flags = canonical_flags_per_hap[idx] if canonical_flags_per_hap is not None else None
-            for _ in range(count):
+            branch_sample = (
+                pcr_branching.sample_pcr_branching(
+                    amplicon,
+                    unit_bounds[idx],
+                    count,
+                    pcr_cycles=model.pcr_cycles,
+                    pcr_cycle_efficiency=model.pcr_cycle_efficiency,
+                    pcr_initial_templates=model.pcr_initial_templates,
+                    pcr_slip_rate_per_cycle=model.pcr_slip_rate_per_cycle,
+                    unit_stutter_pmf=model.unit_stutter_pmf,
+                    interior_margin=model.unit_stutter_interior_margin,
+                    skip_noncanonical=model.unit_stutter_skip_noncanonical,
+                    rng=rng,
+                    canonical_flags=c_flags,
+                )
+                if count > 0
+                and model.pcr_stutter_mode == "cycle_branching"
+                and model.pcr_slip_rate_per_cycle > 0
+                else None
+            )
+            for slot_idx in range(count):
                 mol_id += 1
-                kind, seq, detail = _choose_product(
+                kind, seq, detail = pcr_branching.choose_pcr_product(
                     amplicon,
                     partner,
-                    model,
-                    rng,
+                    smear_rate=model.smear_rate,
+                    smear_junction_beta=model.smear_junction_beta,
+                    smear_min_keep=model.smear_min_keep,
+                    chimera_rate=model.chimera_rate,
+                    chimera_mode=model.chimera_mode,
+                    concatemer_rate=model.concatemer_rate,
+                    rng=rng,
                     bounds_self=bounds_self,
                     bounds_partner=bounds_partner,
                     partner_picker=partner_picker,
                 )
-                if kind == "full" and model.unit_stutter_rate:
-                    slipped = _unit_stutter(amplicon, unit_bounds[idx], model, rng, c_flags)
-                    if slipped:
-                        kind, (seq, detail) = "smear", slipped
+                if kind == "full":
+                    if branch_sample is not None:
+                        seq, detail = branch_sample.get(slot_idx)
+                        if detail:
+                            kind = "smear"
+                    elif model.pcr_stutter_mode == "independent" and model.unit_stutter_rate:
+                        slipped = pcr_branching.unit_stutter(
+                            amplicon,
+                            unit_bounds[idx],
+                            model.unit_stutter_rate,
+                            model.unit_stutter_pmf,
+                            rng,
+                            interior_margin=model.unit_stutter_interior_margin,
+                            skip_noncanonical=model.unit_stutter_skip_noncanonical,
+                            canonical_flags=c_flags,
+                        )
+                        if slipped:
+                            kind, (seq, detail) = "smear", slipped
                 yield _finish(
                     mol_id,
                     hap_index,
