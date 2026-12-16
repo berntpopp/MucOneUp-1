@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from Bio import SeqIO
@@ -17,9 +18,11 @@ from muc_one_up.snp_integrator import (
     RS4072037_OFFSET_BP,
     RS4072037_REF_BASE,
     build_rs4072037_snps,
+    build_rs4072037_spec_entries,
     integrate_flanking_snps,
     parse_flanking_snps,
     parse_rs4072037_genotype,
+    reserved_flanking_positions,
     resolve_flanking_snps,
 )
 
@@ -399,3 +402,158 @@ class TestFlankingSNPsCLI:
             ],
         )
         assert res_haploid.exit_code != 0
+
+    def test_rs4072037_spec_entries_and_gg_reserves_random_snps(
+        self, shipped_config: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        specs = build_rs4072037_spec_entries("G/A", 2)
+        assert len(specs) == 2
+        assert specs[0]["haplotype"] == 1 and specs[0]["alt_base"] == "G"
+        assert specs[1]["haplotype"] == 2 and specs[1]["alt_base"] == "A"
+        with pytest.raises(ValueError, match="requires at least 2 haplotypes"):
+            build_rs4072037_spec_entries("G/G", 1)
+
+        left = shipped_config["constants"]["hg38"]["left"]
+        right = shipped_config["constants"]["hg38"]["right"]
+        vntr = shipped_config["repeats"]["1"] + shipped_config["repeats"]["9"]
+        seqs = [left + vntr + right, left + vntr + right]
+        pos_37 = len(left) - 37
+        assert reserved_flanking_positions(
+            build_rs4072037_spec_entries("G/G", 2), seqs, shipped_config
+        ) == {(1, pos_37), (2, pos_37)}
+
+        # Force generate_random_snps to propose mutations right on left[-37] for both haplotypes
+        # plus one unrelated flank SNP; G/G must reserve -37 on both haplotypes and keep G!
+        def fake_random_snps(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            return [
+                {"haplotype": 1, "position": pos_37, "ref_base": "G", "alt_base": "A"},
+                {"haplotype": 2, "position": pos_37, "ref_base": "G", "alt_base": "T"},
+                {"haplotype": 1, "position": 10, "ref_base": left[10], "alt_base": "T"},
+            ]
+
+        monkeypatch.setattr("muc_one_up.cli.snps.generate_random_snps", fake_random_snps)
+
+        out_dir = tmp_path / "gg_reserved"
+        snp_out = tmp_path / "gg_rand.tsv"
+        res = CliRunner().invoke(
+            cli,
+            [
+                "--config",
+                str(CONFIG_PATH),
+                "simulate",
+                "--out-dir",
+                str(out_dir),
+                "--out-base",
+                "gg",
+                "--fixed-lengths",
+                "30",
+                "--rs4072037-genotype",
+                "G/G",
+                "--random-snps",
+                "--random-snp-density",
+                "1.0",
+                "--random-snp-output-file",
+                str(snp_out),
+                "--seed",
+                "42",
+            ],
+        )
+        assert res.exit_code == 0, res.output
+
+        out_seqs = _read_fasta_seqs(out_dir / "gg.001.simulated.fa")
+        assert out_seqs[0][pos_37] == "G"
+        assert out_seqs[1][pos_37] == "G"
+        assert out_seqs[0][10] == "T"
+
+        written_snps = [
+            line
+            for line in snp_out.read_text(encoding="utf-8").splitlines()
+            if not line.startswith("#")
+        ]
+        assert len(written_snps) == 1
+        assert written_snps[0].startswith("1\t10\t")
+
+        stats = json.loads((out_dir / "gg.001.simulation_stats.json").read_text(encoding="utf-8"))
+        assert stats["haplotype_statistics"][0]["snp_count"] == 1
+        assert stats["haplotype_statistics"][1]["snp_count"] == 0
+
+    def test_reads_amplicon_empirical_pacbio_profile_without_pbsim3_model(
+        self, tmp_path: Path
+    ) -> None:
+        """Empirical PacBio profiles like hifi_revio_amplicon_v2 do not need model_type/model_file."""
+        partial_cfg = {
+            "tools": {"samtools": "samtools", "minimap2": "minimap2"},
+            "amplicon_params": {
+                "forward_primer": "GGAGAAAAGGAGACTTCGGCTACCCAG",
+                "reverse_primer": "GCCGTTGTGCACCAGAGTAGAAGCTGA",
+            },
+        }
+        cfg_path = tmp_path / "partial_pacbio.json"
+        cfg_path.write_text(json.dumps(partial_cfg), encoding="utf-8")
+        fasta_path = tmp_path / "haps.fa"
+        fasta_path.write_text(">hap1\nACGT\n", encoding="utf-8")
+
+        captured: dict[str, Any] = {}
+
+        def fake_batch(cfg: dict[str, Any], *args: Any, **kwargs: Any) -> None:
+            captured["config"] = cfg
+
+        runner = CliRunner()
+        with patch("muc_one_up.cli.commands.reads._run_batch_simulation", side_effect=fake_batch):
+            ok_res = runner.invoke(
+                cli,
+                [
+                    "--config",
+                    str(cfg_path),
+                    "reads",
+                    "amplicon",
+                    str(fasta_path),
+                    "--read-profile",
+                    "hifi_revio_amplicon_v2",
+                    "--coverage",
+                    "50",
+                    "--no-align",
+                    "--out-dir",
+                    str(tmp_path / "out_ok"),
+                ],
+            )
+            assert ok_res.exit_code == 0, ok_res.output
+            assert captured["config"]["read_model"]["name"] == "hifi_revio_amplicon_v2"
+            assert captured["config"]["pacbio_params"]["coverage"] == 50
+
+            # Non-empirical PacBio profile (hifi_amplicon_v1) still requires model_type/model_file
+            non_emp_res = runner.invoke(
+                cli,
+                [
+                    "--config",
+                    str(cfg_path),
+                    "reads",
+                    "amplicon",
+                    str(fasta_path),
+                    "--read-profile",
+                    "hifi_amplicon_v1",
+                    "--out-dir",
+                    str(tmp_path / "out_v1"),
+                ],
+            )
+            assert non_emp_res.exit_code != 0
+            assert "Missing required PacBio parameters" in non_emp_res.output
+
+            # WGS reads pacbio always requires model_type/model_file
+            wgs_cfg = {**partial_cfg, "read_model": {"profile": "hifi_revio_amplicon_v2"}}
+            wgs_cfg_path = tmp_path / "wgs_pacbio.json"
+            wgs_cfg_path.write_text(json.dumps(wgs_cfg), encoding="utf-8")
+            wgs_res = runner.invoke(
+                cli,
+                [
+                    "--config",
+                    str(wgs_cfg_path),
+                    "reads",
+                    "pacbio",
+                    str(fasta_path),
+                    "--out-dir",
+                    str(tmp_path / "out_wgs"),
+                ],
+            )
+            assert wgs_res.exit_code != 0
+            assert "Missing required PacBio parameters" in wgs_res.output

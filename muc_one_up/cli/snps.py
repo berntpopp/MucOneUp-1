@@ -10,14 +10,13 @@ from typing import Any
 
 from ..exceptions import SNPIntegrationError, ValidationError
 from ..snp_integrator import (
-    RS4072037_OFFSET_BP,
-    RS4072037_REF_BASE,
     apply_snps_to_sequences,
+    build_rs4072037_spec_entries,
     generate_random_snps,
     get_vntr_boundaries,
     parse_flanking_snps,
-    parse_rs4072037_genotype,
     parse_snp_file,
+    reserved_flanking_positions,
     resolve_flanking_snps,
     write_snps_to_file,
 )
@@ -29,8 +28,8 @@ def _resolve_cli_flanking_snps(
     config: dict[str, Any],
     results: list[HaplotypeResult],
     current_sequences: list[str],
-) -> list[dict[str, Any]]:
-    """Resolve rs4072037 genotype and --flanking-snps options into SNP dicts."""
+) -> tuple[list[dict[str, Any]], set[tuple[int, int]]]:
+    """Resolve rs4072037 genotype and --flanking-snps into SNPs and reserved coordinates."""
     raw_rs = getattr(args, "rs4072037_genotype", None)
     rs_genotype: str | None = raw_rs if isinstance(raw_rs, str) and raw_rs.strip() else None
 
@@ -44,41 +43,16 @@ def _resolve_cli_flanking_snps(
         flanking_specs = None
 
     if rs_genotype is None and flanking_specs is None:
-        return []
+        return [], set()
 
     vntr_bounds = get_vntr_boundaries(results, config)
     specs: list[dict[str, Any]] = []
 
     if rs_genotype is not None:
         try:
-            allele1, allele2 = parse_rs4072037_genotype(rs_genotype)
+            specs.extend(build_rs4072037_spec_entries(rs_genotype, len(current_sequences)))
         except ValueError as e:
             raise ValidationError(str(e)) from e
-        if len(current_sequences) < 2:
-            raise ValidationError(
-                f"--rs4072037-genotype '{rs_genotype}' requires at least 2 haplotypes, "
-                f"got {len(current_sequences)}"
-            )
-        specs.extend(
-            [
-                {
-                    "haplotype": 1,
-                    "side": "left",
-                    "position_offset": RS4072037_OFFSET_BP,
-                    "alt_base": allele1,
-                    "expected_ref": RS4072037_REF_BASE,
-                    "source": "rs4072037",
-                },
-                {
-                    "haplotype": 2,
-                    "side": "left",
-                    "position_offset": RS4072037_OFFSET_BP,
-                    "alt_base": allele2,
-                    "expected_ref": RS4072037_REF_BASE,
-                    "source": "rs4072037",
-                },
-            ]
-        )
 
     if flanking_specs is not None:
         try:
@@ -87,7 +61,13 @@ def _resolve_cli_flanking_snps(
             raise ValidationError(str(e)) from e
 
     try:
-        return resolve_flanking_snps(specs, current_sequences, config, vntr_boundaries=vntr_bounds)
+        resolved = resolve_flanking_snps(
+            specs, current_sequences, config, vntr_boundaries=vntr_bounds
+        )
+        reserved = reserved_flanking_positions(
+            specs, current_sequences, config, vntr_boundaries=vntr_bounds
+        )
+        return resolved, reserved
     except ValueError as e:
         raise SNPIntegrationError(f"Failed to resolve flanking SNPs: {e}") from e
 
@@ -131,7 +111,9 @@ def integrate_snps_unified(
     if predefined_snps is not None:
         snps_from_source = predefined_snps
     else:
-        flanking_snp_list = _resolve_cli_flanking_snps(args, config, results, current_sequences)
+        flanking_snp_list, reserved_positions = _resolve_cli_flanking_snps(
+            args, config, results, current_sequences
+        )
 
         if args.snp_input_file:
             try:
@@ -163,12 +145,11 @@ def integrate_snps_unified(
                 vntr_bounds,
                 rng=rng,
             )
-            if flanking_snp_list:
-                reserved = {(s["haplotype"], s["position"]) for s in flanking_snp_list}
+            if reserved_positions:
                 generated_snp_list_for_output = [
                     s
                     for s in generated_snp_list_for_output
-                    if (s["haplotype"], s["position"]) not in reserved
+                    if (s["haplotype"], s["position"]) not in reserved_positions
                 ]
             snps_from_source = list(generated_snp_list_for_output)
             logging.info(f"Generated {len(snps_from_source)} random SNPs")

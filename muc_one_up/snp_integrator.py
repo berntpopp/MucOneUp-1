@@ -498,6 +498,108 @@ def _extract_assembly_constants(config: dict[str, Any]) -> dict[str, str]:
     return {"left": "", "right": ""}
 
 
+def _resolve_flanking_spec_position(
+    spec: dict[str, Any],
+    sequences: Sequence[str],
+    left_len: int,
+    right_len: int,
+    vntr_boundaries: list[dict[str, int]] | None,
+) -> tuple[int, int, str, str]:
+    """Validate one flanking spec against sequences and return ``(hap, abs_pos, actual_ref, alt_base)``."""
+    hap = int(spec["haplotype"])
+    if hap < 1 or hap > len(sequences):
+        raise ValueError(f"Flanking SNP haplotype {hap} out of range (1..{len(sequences)})")
+    seq = sequences[hap - 1]
+
+    if vntr_boundaries is not None and hap - 1 < len(vntr_boundaries):
+        vntr_start = vntr_boundaries[hap - 1]["start"]
+        vntr_end = vntr_boundaries[hap - 1]["end"]
+    else:
+        vntr_start = left_len
+        vntr_end = max(vntr_start, len(seq) - right_len)
+
+    side = str(spec["side"]).lower()
+    offset = int(spec["position_offset"])
+    alt_base = str(spec["alt_base"]).upper()
+
+    if side == "left":
+        if vntr_start <= 0:
+            raise ValueError(
+                f"Cannot apply left flanking SNP on haplotype {hap}: left flank is empty"
+            )
+        if offset < -vntr_start or offset >= vntr_start:
+            raise ValueError(
+                f"Left flanking SNP offset {offset} out of bounds for left flank length "
+                f"{vntr_start} on haplotype {hap}"
+            )
+        abs_pos = (vntr_start + offset) if offset < 0 else offset
+    elif side == "right":
+        right_avail = len(seq) - vntr_end
+        if right_avail <= 0:
+            raise ValueError(
+                f"Cannot apply right flanking SNP on haplotype {hap}: right flank is absent"
+            )
+        if offset < 0 or offset >= right_avail:
+            raise ValueError(
+                f"Right flanking SNP offset {offset} out of bounds for right flank length "
+                f"{right_avail} on haplotype {hap}"
+            )
+        abs_pos = vntr_end + offset
+    else:
+        raise ValueError(f"Invalid flank side '{side}'; expected 'left' or 'right'")
+
+    actual_ref = seq[abs_pos].upper()
+    expected_ref = spec.get("expected_ref")
+    if expected_ref is not None and actual_ref != str(expected_ref).upper():
+        raise ValueError(
+            f"Reference base mismatch for flanking SNP at haplotype {hap} position "
+            f"{abs_pos} ({side}:{offset}): expected '{expected_ref}', found '{actual_ref}'"
+        )
+
+    return hap, abs_pos, actual_ref, alt_base
+
+
+def build_rs4072037_spec_entries(genotype: str, num_haplotypes: int) -> list[dict[str, Any]]:
+    """Build cis-phased rs4072037 flanking-SNP spec entries for haplotypes 1 and 2."""
+    allele1, allele2 = parse_rs4072037_genotype(genotype)
+    if num_haplotypes < 2:
+        raise ValueError(
+            f"--rs4072037-genotype '{genotype}' requires at least 2 haplotypes, got {num_haplotypes}"
+        )
+    return [
+        {
+            "haplotype": hap_idx,
+            "side": "left",
+            "position_offset": RS4072037_OFFSET_BP,
+            "alt_base": allele,
+            "expected_ref": RS4072037_REF_BASE,
+            "source": "rs4072037",
+        }
+        for hap_idx, allele in ((1, allele1), (2, allele2))
+    ]
+
+
+def reserved_flanking_positions(
+    flanking_specs: Sequence[dict[str, Any]],
+    sequences: Sequence[str],
+    config: dict[str, Any],
+    vntr_boundaries: list[dict[str, int]] | None = None,
+) -> set[tuple[int, int]]:
+    """Return ``(haplotype, position)`` pairs reserved by flanking SNP specs (including ref alleles)."""
+    if not flanking_specs:
+        return set()
+    asm_const = _extract_assembly_constants(config)
+    left_len = len(asm_const["left"])
+    right_len = len(asm_const["right"])
+    reserved: set[tuple[int, int]] = set()
+    for spec in flanking_specs:
+        hap, abs_pos, _, _ = _resolve_flanking_spec_position(
+            spec, sequences, left_len, right_len, vntr_boundaries
+        )
+        reserved.add((hap, abs_pos))
+    return reserved
+
+
 def resolve_flanking_snps(
     flanking_specs: Sequence[dict[str, Any]],
     sequences: Sequence[str],
@@ -521,55 +623,11 @@ def resolve_flanking_snps(
     seen_targets: dict[tuple[int, int], str] = {}
 
     for spec in flanking_specs:
-        hap = int(spec["haplotype"])
-        if hap < 1 or hap > len(sequences):
-            raise ValueError(f"Flanking SNP haplotype {hap} out of range (1..{len(sequences)})")
-        seq = sequences[hap - 1]
-
-        if vntr_boundaries is not None and hap - 1 < len(vntr_boundaries):
-            vntr_start = vntr_boundaries[hap - 1]["start"]
-            vntr_end = vntr_boundaries[hap - 1]["end"]
-        else:
-            vntr_start = left_len
-            vntr_end = max(vntr_start, len(seq) - right_len)
-
+        hap, abs_pos, actual_ref, alt_base = _resolve_flanking_spec_position(
+            spec, sequences, left_len, right_len, vntr_boundaries
+        )
         side = str(spec["side"]).lower()
         offset = int(spec["position_offset"])
-        alt_base = str(spec["alt_base"]).upper()
-
-        if side == "left":
-            if vntr_start <= 0:
-                raise ValueError(
-                    f"Cannot apply left flanking SNP on haplotype {hap}: left flank is empty"
-                )
-            if offset < -vntr_start or offset >= vntr_start:
-                raise ValueError(
-                    f"Left flanking SNP offset {offset} out of bounds for left flank length "
-                    f"{vntr_start} on haplotype {hap}"
-                )
-            abs_pos = (vntr_start + offset) if offset < 0 else offset
-        elif side == "right":
-            right_avail = len(seq) - vntr_end
-            if right_avail <= 0:
-                raise ValueError(
-                    f"Cannot apply right flanking SNP on haplotype {hap}: right flank is absent"
-                )
-            if offset < 0 or offset >= right_avail:
-                raise ValueError(
-                    f"Right flanking SNP offset {offset} out of bounds for right flank length "
-                    f"{right_avail} on haplotype {hap}"
-                )
-            abs_pos = vntr_end + offset
-        else:
-            raise ValueError(f"Invalid flank side '{side}'; expected 'left' or 'right'")
-
-        actual_ref = seq[abs_pos].upper()
-        expected_ref = spec.get("expected_ref")
-        if expected_ref is not None and actual_ref != str(expected_ref).upper():
-            raise ValueError(
-                f"Reference base mismatch for flanking SNP at haplotype {hap} position "
-                f"{abs_pos} ({side}:{offset}): expected '{expected_ref}', found '{actual_ref}'"
-            )
 
         if actual_ref == alt_base:
             if spec.get("source") == "rs4072037":
@@ -624,29 +682,7 @@ def build_rs4072037_snps(
     second genotype allele. Only alleles differing from ``'G'`` produce a SNP
     mutation.
     """
-    allele1, allele2 = parse_rs4072037_genotype(genotype)
-    if len(sequences) < 2:
-        raise ValueError(
-            f"--rs4072037-genotype '{genotype}' requires at least 2 haplotypes, got {len(sequences)}"
-        )
-    specs = [
-        {
-            "haplotype": 1,
-            "side": "left",
-            "position_offset": RS4072037_OFFSET_BP,
-            "alt_base": allele1,
-            "expected_ref": RS4072037_REF_BASE,
-            "source": "rs4072037",
-        },
-        {
-            "haplotype": 2,
-            "side": "left",
-            "position_offset": RS4072037_OFFSET_BP,
-            "alt_base": allele2,
-            "expected_ref": RS4072037_REF_BASE,
-            "source": "rs4072037",
-        },
-    ]
+    specs = build_rs4072037_spec_entries(genotype, len(sequences))
     return resolve_flanking_snps(specs, sequences, config, vntr_boundaries=vntr_boundaries)
 
 
@@ -661,32 +697,7 @@ def integrate_flanking_snps(
     """Resolve and apply cis-phased rs4072037 and/or flanking SNPs to haplotype sequences."""
     all_specs: list[dict[str, Any]] = []
     if rs4072037_genotype is not None:
-        allele1, allele2 = parse_rs4072037_genotype(rs4072037_genotype)
-        if len(haplotype_sequences) < 2:
-            raise ValueError(
-                f"--rs4072037-genotype '{rs4072037_genotype}' requires at least 2 haplotypes, "
-                f"got {len(haplotype_sequences)}"
-            )
-        all_specs.extend(
-            [
-                {
-                    "haplotype": 1,
-                    "side": "left",
-                    "position_offset": RS4072037_OFFSET_BP,
-                    "alt_base": allele1,
-                    "expected_ref": RS4072037_REF_BASE,
-                    "source": "rs4072037",
-                },
-                {
-                    "haplotype": 2,
-                    "side": "left",
-                    "position_offset": RS4072037_OFFSET_BP,
-                    "alt_base": allele2,
-                    "expected_ref": RS4072037_REF_BASE,
-                    "source": "rs4072037",
-                },
-            ]
-        )
+        all_specs.extend(build_rs4072037_spec_entries(rs4072037_genotype, len(haplotype_sequences)))
     if flanking_snps:
         all_specs.extend(parse_flanking_snps(flanking_snps))
 
