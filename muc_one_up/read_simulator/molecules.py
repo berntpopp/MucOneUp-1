@@ -47,7 +47,7 @@ __all__ = [
 _HP_RUN_REGEX: dict[int, re.Pattern[str]] = {}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HpEdit:
     """One injected homopolymer length change.
 
@@ -69,7 +69,7 @@ class SourceInterval(NamedTuple):
     seq: str
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Molecule:
     """A simulated template molecule; ``seq`` is in sequencing orientation."""
 
@@ -122,8 +122,6 @@ class MoleculeModel:
             "chimera_rate",
             "concatemer_rate",
             "unit_stutter_rate",
-            "pcr_cycle_efficiency",
-            "pcr_slip_rate_per_cycle",
         ):
             value = getattr(self, name)
             if isinstance(value, bool) or not 0.0 <= value <= 1.0:
@@ -151,26 +149,7 @@ class MoleculeModel:
             parse_pmf(dict(self.unit_stutter_pmf), "unit_stutter_pmf", run_len=10**9)
             if any(k == 0 for k, _ in self.unit_stutter_pmf):
                 raise ValueError("unit_stutter_pmf must not contain 0 units")
-        for int_name in ("unit_stutter_interior_margin", "pcr_cycles", "pcr_initial_templates"):
-            val = getattr(self, int_name)
-            min_val = 0 if int_name == "unit_stutter_interior_margin" else 1
-            if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
-                raise ValueError(f"{int_name} must be an integer >= {min_val}, got {val!r}")
-        if not isinstance(self.unit_stutter_skip_noncanonical, bool):
-            raise ValueError(
-                "unit_stutter_skip_noncanonical must be a boolean, "
-                f"got {self.unit_stutter_skip_noncanonical!r}"
-            )
-        if self.chimera_mode not in pcr_branching.CHIMERA_MODES:
-            raise ValueError(
-                f"chimera_mode must be one of {pcr_branching.CHIMERA_MODES}, "
-                f"got {self.chimera_mode!r}"
-            )
-        if self.pcr_stutter_mode not in pcr_branching.PCR_STUTTER_MODES:
-            raise ValueError(
-                f"pcr_stutter_mode must be one of {pcr_branching.PCR_STUTTER_MODES}, "
-                f"got {self.pcr_stutter_mode!r}"
-            )
+        pcr_branching.validate_pcr_model_fields(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, object]) -> MoleculeModel:
@@ -288,14 +267,22 @@ def _finish(
     model: MoleculeModel,
     rng: random.Random,
     detail: str = "",
-    runs: Sequence[tuple[int, int, str]] | None = None,
+    runs: pcr_branching.RunTuple | None = None,
+    fast_session: pcr_branching.FastStutterSession | None = None,
+    cache_key: tuple[int, int] | None = None,
 ) -> Molecule:
     """Assign strand, apply stutter in source orientation, then orient for sequencing."""
     strand = "+" if rng.random() < model.forward_frac else "-"
     seq: str = source_seq
     edits: tuple[HpEdit, ...] = ()
-    if model.stutter is not None:
-        seq, edits = apply_stutter(source_seq, model.stutter, strand, rng, runs=runs)
+    table = model.stutter
+    if table is not None:
+        if fast_session is not None:
+            seq, edits = fast_session.apply(
+                source_seq, strand, rng, HpEdit, runs=runs, cache_key=cache_key
+            )
+        else:
+            seq, edits = apply_stutter(source_seq, table, strand, rng, runs=runs)
     if strand == "-":
         seq = reverse_complement(seq)
     return Molecule(mol_id, hap, kind, strand, seq, span[0], span[1], edits, detail)
@@ -338,9 +325,19 @@ def iter_amplicon_molecules(
         )
 
     def _generate() -> Iterator[Molecule]:
+        table = model.stutter
+        min_len = table.min_len if table is not None else 0
         amp_runs = (
-            [tuple(homopolymer_runs(a, model.stutter.min_len)) for a in amplicons]
-            if model.stutter is not None
+            [tuple(homopolymer_runs(a, min_len)) for a in amplicons] if table is not None else None
+        )
+        amp_runs_by_seq = dict(zip(amplicons, amp_runs, strict=True)) if amp_runs else {}
+        fast_session = (
+            pcr_branching.FastStutterSession(
+                table, amplicons, amp_runs, lambda s: tuple(homopolymer_runs(s, min_len))
+            )
+            if table is not None
+            and amp_runs is not None
+            and model.pcr_stutter_mode == "cycle_branching"
             else None
         )
         canonical_set = (
@@ -366,19 +363,8 @@ def iter_amplicon_molecules(
             full_runs = amp_runs[idx] if amp_runs is not None else None
             c_flags = canonical_flags_per_hap[idx] if canonical_flags_per_hap is not None else None
             branch_sample = (
-                pcr_branching.sample_pcr_branching(
-                    amplicon,
-                    unit_bounds[idx],
-                    count,
-                    pcr_cycles=model.pcr_cycles,
-                    pcr_cycle_efficiency=model.pcr_cycle_efficiency,
-                    pcr_initial_templates=model.pcr_initial_templates,
-                    pcr_slip_rate_per_cycle=model.pcr_slip_rate_per_cycle,
-                    unit_stutter_pmf=model.unit_stutter_pmf,
-                    interior_margin=model.unit_stutter_interior_margin,
-                    skip_noncanonical=model.unit_stutter_skip_noncanonical,
-                    rng=rng,
-                    canonical_flags=c_flags,
+                pcr_branching.sample_branching_for_model(
+                    amplicon, unit_bounds[idx], count, model, c_flags, rng
                 )
                 if count > 0
                 and model.pcr_stutter_mode == "cycle_branching"
@@ -387,38 +373,22 @@ def iter_amplicon_molecules(
             )
             for slot_idx in range(count):
                 mol_id += 1
-                kind, seq, detail = pcr_branching.choose_pcr_product(
+                kind, seq, detail, mol_runs, cache_key = pcr_branching.resolve_amplicon_slot(
                     amplicon,
                     partner,
-                    smear_rate=model.smear_rate,
-                    smear_junction_beta=model.smear_junction_beta,
-                    smear_min_keep=model.smear_min_keep,
-                    chimera_rate=model.chimera_rate,
-                    chimera_mode=model.chimera_mode,
-                    concatemer_rate=model.concatemer_rate,
-                    rng=rng,
+                    slot_idx,
+                    idx,
+                    model,
                     bounds_self=bounds_self,
                     bounds_partner=bounds_partner,
                     partner_picker=partner_picker,
+                    canonical_flags=c_flags,
+                    branch_sample=branch_sample,
+                    full_runs=full_runs,
+                    amp_runs_by_seq=amp_runs_by_seq,
+                    min_len=min_len,
+                    rng=rng,
                 )
-                if kind == "full":
-                    if branch_sample is not None:
-                        seq, detail = branch_sample.get(slot_idx)
-                        if detail:
-                            kind = "smear"
-                    elif model.pcr_stutter_mode == "independent" and model.unit_stutter_rate:
-                        slipped = pcr_branching.unit_stutter(
-                            amplicon,
-                            unit_bounds[idx],
-                            model.unit_stutter_rate,
-                            model.unit_stutter_pmf,
-                            rng,
-                            interior_margin=model.unit_stutter_interior_margin,
-                            skip_noncanonical=model.unit_stutter_skip_noncanonical,
-                            canonical_flags=c_flags,
-                        )
-                        if slipped:
-                            kind, (seq, detail) = "smear", slipped
                 yield _finish(
                     mol_id,
                     hap_index,
@@ -428,22 +398,34 @@ def iter_amplicon_molecules(
                     model,
                     rng,
                     detail,
-                    runs=full_runs if seq is amplicon else None,
+                    runs=mol_runs,
+                    fast_session=fast_session,
+                    cache_key=cache_key,
                 )
         if model.offtarget_frac:
             n_off = round(mol_id * model.offtarget_frac / (1.0 - model.offtarget_frac))
-            weights = [len(s.seq) for s in sources]
-            for _ in range(n_off):
-                source = rng.choices(sources, weights=weights)[0]
-                length = min(
-                    len(source.seq),
-                    _lognormal_length(model.offtarget_median_bp, model.offtarget_sigma, rng),
-                )
-                start = rng.randrange(0, len(source.seq) - length + 1)
-                piece = source.seq[start : start + length]
-                span = (source.start + start, source.start + start + length)
+            runs_fn = (lambda s: tuple(homopolymer_runs(s, min_len))) if table is not None else None
+            for hap, piece, span, off_runs in pcr_branching.iter_offtarget_specs(
+                sources,
+                n_off,
+                model.offtarget_median_bp,
+                model.offtarget_sigma,
+                min_len,
+                runs_fn,
+                rng,
+            ):
                 mol_id += 1
-                yield _finish(mol_id, source.hap, "offtarget", piece, span, model, rng)
+                yield _finish(
+                    mol_id,
+                    hap,
+                    "offtarget",
+                    piece,
+                    span,
+                    model,
+                    rng,
+                    runs=off_runs,
+                    fast_session=fast_session,
+                )
 
     return _generate()
 

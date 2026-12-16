@@ -11,10 +11,18 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Callable, Collection, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, TypeVar
 
-from .stutter import Pmf
+from .stutter import Pmf, StutterTable
+
+if TYPE_CHECKING:
+    from .molecules import MoleculeModel
+
+_EditT = TypeVar("_EditT")
+_ACGT = frozenset("ACGT")
 
 SMEAR_MAX_KEEP = 0.95  # smear products keep at most this fraction of the amplicon
 CHIMERA_MODES = ("fraction", "unit_boundary")
@@ -24,19 +32,38 @@ _MIN_POOL_CAP = 4096
 _MAX_POOL_CAP = 32768
 _DEFAULT_BRANCHING_PMF: Pmf = ((-1, 0.9), (1, 0.1))
 
+RunTuple = tuple[tuple[int, int, str], ...]
+_EntrySpec = tuple[float, tuple[int, ...], tuple[float, ...]]
+_FastBucketItem = tuple[int, int, str, int, tuple[int, ...], tuple[float, ...]]
+_FastHighItem = tuple[int, int, str, int, float, tuple[int, ...], tuple[float, ...]]
+_FastBucket = tuple[int, float, tuple[_FastBucketItem, ...]]
+FastPlan = tuple[tuple[_FastHighItem, ...], tuple[_FastBucket, ...]]
+
 __all__ = [
     "CHIMERA_MODES",
     "PCR_STUTTER_MODES",
     "SMEAR_MAX_KEEP",
+    "BranchingEvent",
+    "FastPlan",
+    "FastStutterSession",
     "PcrBranchingSample",
     "PcrLineage",
+    "apply_compiled_stutter",
+    "apply_stutter_uncached",
     "canonical_unit_flags",
     "chimera_product",
     "choose_pcr_product",
+    "compile_stutter_plan",
+    "iter_offtarget_specs",
+    "join_homopolymer_runs",
+    "resolve_amplicon_slot",
+    "runs_for_pcr_product",
     "sample_pcr_branching",
     "select_chimera_partner",
+    "slice_homopolymer_runs",
     "smear_product",
     "unit_stutter",
+    "validate_pcr_model_fields",
 ]
 
 
@@ -213,12 +240,23 @@ def unit_stutter(
 
 
 @dataclass(frozen=True, slots=True)
+class BranchingEvent:
+    """One clonal PCR slippage event recorded during cycle branching."""
+
+    k: int
+    start: int
+    end: int
+    unit_count: int
+    bp_len: int
+
+
+@dataclass(frozen=True, slots=True)
 class PcrLineage:
     """Clonal VNTR unit lineage propagated across PCR cycles."""
 
     units: tuple[int, ...]
     flags: tuple[bool, ...]
-    events: tuple[tuple[int, int, int], ...]
+    events: tuple[BranchingEvent, ...]
 
 
 class PcrBranchingSample:
@@ -247,21 +285,26 @@ class PcrBranchingSample:
     def __len__(self) -> int:
         return len(self._sampled_lids)
 
-    def get(self, slot_idx: int) -> tuple[str, str]:
-        """Return ``(seq, detail)`` for ``slot_idx``; wild-type returns ``(amplicon, "")``."""
+    def get_with_id(self, slot_idx: int) -> tuple[int, str, str]:
+        """Return ``(lineage_id, seq, detail)`` for ``slot_idx``."""
         lid = self._sampled_lids[slot_idx]
         cached = self._cache.get(lid)
         if cached is not None:
-            return cached
+            return lid, cached[0], cached[1]
         lineage = self._lineages[lid]
         if not lineage.events:
             res = (self._amplicon, "")
         else:
             seq = self._prefix + "".join(self._unit_seqs[u] for u in lineage.units) + self._suffix
-            detail = ",".join(f"unit_stutter:{k:+d}:{a}-{b}" for k, a, b in lineage.events)
+            detail = ",".join(f"unit_stutter:{e.k:+d}:{e.start}-{e.end}" for e in lineage.events)
             res = (seq, detail)
         self._cache[lid] = res
-        return res
+        return lid, res[0], res[1]
+
+    def get(self, slot_idx: int) -> tuple[str, str]:
+        """Return ``(seq, detail)`` for ``slot_idx``; wild-type returns ``(amplicon, "")``."""
+        _, seq, detail = self.get_with_id(slot_idx)
+        return seq, detail
 
 
 def _draw_binomial(n: int, p: float, rng: random.Random) -> int:
@@ -273,16 +316,24 @@ def _draw_binomial(n: int, p: float, rng: random.Random) -> int:
     if p > 0.5:
         return n - _draw_binomial(n, 1.0 - p, rng)
     rand = rng.random
-    if n <= 32:
+    if n <= 32 or p < 1e-15:
         return sum(1 for _ in range(n) if rand() < p)
     log1mp = math.log1p(-p)
+    if log1mp == 0.0:
+        return 0
+    inv_log1mp = 1.0 / log1mp
+    if not math.isfinite(inv_log1mp):
+        return 0
     k = 0
     idx = -1
     while True:
         u = rand()
         if u >= 1.0 - 1e-15:
             u = 1.0 - 1e-15
-        idx += 1 + math.floor(math.log1p(-u) / log1mp)
+        step_f = math.log1p(-u) * inv_log1mp
+        if not math.isfinite(step_f):
+            break
+        idx += 1 + math.floor(step_f)
         if idx >= n:
             break
         k += 1
@@ -361,8 +412,11 @@ def _mutate_lineage(
         i = rng.choice(candidates)
     else:
         i = rng.randrange(lo, hi + 1)
-    a = bounds[parent.units[i]]
-    b = bounds[parent.units[i + abs_k - 1] + 1]
+    selected = parent.units[i : i + abs_k]
+    a = bounds[min(selected)]
+    b = bounds[max(selected) + 1]
+    bp_len = sum(bounds[u + 1] - bounds[u] for u in selected)
+    event = BranchingEvent(k=k, start=a, end=b, unit_count=abs_k, bp_len=bp_len)
     if k < 0:
         new_units = parent.units[:i] + parent.units[i + abs_k :]
         new_flags = parent.flags[:i] + parent.flags[i + abs_k :]
@@ -373,7 +427,7 @@ def _mutate_lineage(
         new_flags = (
             parent.flags[: i + abs_k] + parent.flags[i : i + abs_k] + parent.flags[i + abs_k :]
         )
-    return PcrLineage(new_units, new_flags, (*parent.events, (k, a, b)))
+    return PcrLineage(new_units, new_flags, (*parent.events, event))
 
 
 def sample_pcr_branching(
@@ -475,3 +529,493 @@ def sample_pcr_branching(
         lid_weights = [pool_counts[lid] for lid in lids]
         sampled_lids = rng.choices(lids, weights=lid_weights, k=count)
     return PcrBranchingSample(amplicon, bounds, lineages, sampled_lids)
+
+
+def join_homopolymer_runs(
+    seq: str,
+    runs_left: RunTuple,
+    cut_left: int,
+    runs_right: RunTuple,
+    cut_right: int,
+    min_len: int,
+) -> RunTuple:
+    """Compute exact homopolymer runs of ``seq = left[:cut_left] + right[cut_right:]``."""
+    n_seq = len(seq)
+    if n_seq == 0:
+        return ()
+    eff = max(min_len, 1)
+    ch_l = seq[cut_left - 1].upper() if cut_left > 0 else ""
+    ch_r = seq[cut_left].upper() if cut_left < n_seq else ""
+    acgt = _ACGT
+    jl = cut_left
+    if ch_l in acgt:
+        jl -= 1
+        while jl > 0 and seq[jl - 1].upper() == ch_l:
+            jl -= 1
+    jr = cut_left
+    if ch_r in acgt:
+        jr += 1
+        while jr < n_seq and seq[jr].upper() == ch_r:
+            jr += 1
+    mid: list[tuple[int, int, str]] = []
+    if ch_l in acgt and ch_l == ch_r:
+        if jr - jl >= eff:
+            mid.append((jl, jr, ch_l))
+    else:
+        if ch_l in acgt and cut_left - jl >= eff:
+            mid.append((jl, cut_left, ch_l))
+        if ch_r in acgt and jr - cut_left >= eff:
+            mid.append((cut_left, jr, ch_r))
+
+    out: list[tuple[int, int, str]] = []
+    for rs, re_, base in runs_left:
+        if re_ > jl:
+            break
+        out.append((rs, re_, base))
+    out.extend(mid)
+    shift = cut_left - cut_right
+    min_rs = jr - shift
+    for rs, re_, base in runs_right:
+        if rs >= min_rs:
+            out.append((rs + shift, re_ + shift, base))
+    return tuple(out)
+
+
+def slice_homopolymer_runs(
+    runs: RunTuple,
+    run_ends: Sequence[int],
+    start: int,
+    length: int,
+    min_len: int,
+) -> RunTuple:
+    """Compute exact homopolymer runs of ``source[start : start + length]`` via ``bisect``."""
+    if not runs or length <= 0:
+        return ()
+    eff = max(min_len, 1)
+    end_off = start + length
+    idx = bisect_right(run_ends, start)
+    n_runs = len(runs)
+    out: list[tuple[int, int, str]] = []
+    while idx < n_runs:
+        rs, re_, base = runs[idx]
+        if rs >= end_off:
+            break
+        cs = rs if rs > start else start
+        ce = re_ if re_ < end_off else end_off
+        if ce - cs >= eff:
+            out.append((cs - start, ce - start, base))
+        idx += 1
+    return tuple(out)
+
+
+def _resolve_error_entry(
+    table: StutterTable,
+    base: str,
+    run_len: int,
+    strand: str,
+    strand_cache: dict[tuple[str, int], _EntrySpec],
+) -> _EntrySpec:
+    entry = strand_cache.get((base, run_len))
+    if entry is not None:
+        return entry
+    pmf = table.resolve(base, run_len, strand)
+    if not pmf:
+        entry = (0.0, (), ())
+    else:
+        errs = sorted(((d, p) for d, p in pmf if d != 0 and p > 0), key=lambda dp: (-dp[1], dp[0]))
+        p_err = sum(p for _, p in errs)
+        if p_err <= 0.0:
+            entry = (0.0, (), ())
+        else:
+            deltas = tuple(d for d, _ in errs)
+            acc = 0.0
+            cums = (*((acc := acc + p / p_err) for _, p in errs[:-1]), 1.0)
+            entry = (p_err, deltas, cums)
+    strand_cache[(base, run_len)] = entry
+    return entry
+
+
+def _pick_delta(deltas: tuple[int, ...], cums: tuple[float, ...], u: float) -> int:
+    if len(deltas) == 1:
+        return deltas[0]
+    for idx in range(len(cums)):
+        if u < cums[idx]:
+            return deltas[idx]
+    return deltas[-1]
+
+
+def _apply_hits(
+    seq: str,
+    hits: list[tuple[int, int, str, int, int]],
+    edit_factory: Callable[[int, str, int, int], _EditT],
+) -> tuple[str, tuple[_EditT, ...]]:
+    if not hits:
+        return seq, ()
+    if len(hits) > 1:
+        hits.sort()
+    parts: list[str] = []
+    edits: list[_EditT] = []
+    p_app = parts.append
+    e_app = edits.append
+    last = 0
+    for start, end, base, run_len, delta in hits:
+        new_len = run_len + delta
+        if last < start:
+            p_app(seq[last:start])
+        run = seq[start:end]
+        p_app(run[:new_len] if delta < 0 else run + run[-1] * delta)
+        e_app(edit_factory(start, base, run_len, new_len))
+        last = end
+    if last < len(seq):
+        p_app(seq[last:])
+    return "".join(parts), tuple(edits)
+
+
+def compile_stutter_plan(
+    runs: RunTuple,
+    table: StutterTable,
+    strand: str,
+    strand_cache: dict[tuple[str, int], _EntrySpec],
+) -> FastPlan:
+    """Compile a template's homopolymer runs into bucketed fast-skip stutter plans."""
+    buckets: dict[float, list[_FastBucketItem]] = {}
+    high: list[_FastHighItem] = []
+    for start, end, base in runs:
+        run_len = end - start
+        p_err, deltas, cums = _resolve_error_entry(table, base, run_len, strand, strand_cache)
+        if p_err <= 0.0:
+            continue
+        if p_err > 0.25:
+            high.append((start, end, base, run_len, p_err, deltas, cums))
+        else:
+            buckets.setdefault(p_err, []).append((start, end, base, run_len, deltas, cums))
+    compiled_buckets: list[_FastBucket] = []
+    for p_err, items in buckets.items():
+        if p_err < 1e-15:
+            for item in items:
+                high.append((item[0], item[1], item[2], item[3], p_err, item[4], item[5]))
+            continue
+        log_q = math.log1p(-p_err)
+        if log_q == 0.0:
+            continue
+        inv_log_q = 1.0 / log_q
+        if not math.isfinite(inv_log_q):
+            continue
+        compiled_buckets.append((len(items), inv_log_q, tuple(items)))
+    return tuple(high), tuple(compiled_buckets)
+
+
+def apply_compiled_stutter(
+    seq: str,
+    compiled: FastPlan,
+    rng: random.Random,
+    edit_factory: Callable[[int, str, int, int], _EditT],
+) -> tuple[str, tuple[_EditT, ...]]:
+    """Apply homopolymer stutter using a precompiled template plan and geometric skips."""
+    high, buckets = compiled
+    rand = rng.random
+    hits: list[tuple[int, int, str, int, int]] = []
+    append = hits.append
+    for start, end, base, run_len, p_err, deltas, cums in high:
+        u = rand()
+        if u < p_err:
+            delta = deltas[0] if len(deltas) == 1 else _pick_delta(deltas, cums, u / p_err)
+            append((start, end, base, run_len, delta))
+    log1p = math.log1p
+    u_max = 1.0 - 1e-15
+    for n_items, inv_log_q, items in buckets:
+        k = 0
+        while True:
+            u = rand()
+            if u >= u_max:
+                u = u_max
+            k += int(log1p(-u) * inv_log_q)
+            if k >= n_items:
+                break
+            start, end, base, run_len, deltas, cums = items[k]
+            delta = deltas[0] if len(deltas) == 1 else _pick_delta(deltas, cums, rand())
+            append((start, end, base, run_len, delta))
+            k += 1
+    return _apply_hits(seq, hits, edit_factory)
+
+
+def apply_stutter_uncached(
+    seq: str,
+    runs: Sequence[tuple[int, int, str]],
+    table: StutterTable,
+    strand: str,
+    rng: random.Random,
+    strand_cache: dict[tuple[str, int], _EntrySpec],
+    edit_factory: Callable[[int, str, int, int], _EditT],
+) -> tuple[str, tuple[_EditT, ...]]:
+    """Fast stutter pass for single-use reads (smears, chimeras, off-target slices)."""
+    rand = rng.random
+    sc_get = strand_cache.get
+    parts: list[str] = []
+    edits: list[_EditT] = []
+    last = 0
+    for start, end, base in runs:
+        run_len = end - start
+        entry = sc_get((base, run_len))
+        if entry is None:
+            entry = _resolve_error_entry(table, base, run_len, strand, strand_cache)
+        p_err, deltas, cums = entry
+        if p_err <= 0.0:
+            continue
+        u = rand()
+        if u >= p_err:
+            continue
+        delta = deltas[0] if len(deltas) == 1 else _pick_delta(deltas, cums, u / p_err)
+        new_len = run_len + delta
+        if last < start:
+            parts.append(seq[last:start])
+        run = seq[start:end]
+        parts.append(run[:new_len] if delta < 0 else run + run[-1] * delta)
+        edits.append(edit_factory(start, base, run_len, new_len))
+        last = end
+    if not parts:
+        return seq, ()
+    if last < len(seq):
+        parts.append(seq[last:])
+    return "".join(parts), tuple(edits)
+
+
+def runs_for_pcr_product(
+    kind: str,
+    seq: str,
+    detail: str,
+    amplicon: str,
+    partner: str | None,
+    full_runs: RunTuple,
+    amp_runs_by_seq: Mapping[str, RunTuple],
+    min_len: int,
+) -> RunTuple | None:
+    """Propagate precomputed homopolymer runs for smear/chimera/concatemer products."""
+    if kind == "smear" and detail.startswith("deletion:"):
+        s_str, _, r_str = detail[9:].partition("-")
+        return join_homopolymer_runs(seq, full_runs, int(s_str), full_runs, int(r_str), min_len)
+    if kind == "concatemer":
+        return join_homopolymer_runs(seq, full_runs, len(amplicon), full_runs, 0, min_len)
+    if kind == "chimera" and partner is not None and detail.startswith("junction:"):
+        partner_runs = amp_runs_by_seq.get(partner)
+        if partner_runs is not None:
+            a_str, _, b_str = detail[9:].partition("|")
+            return join_homopolymer_runs(
+                seq, full_runs, int(a_str), partner_runs, int(b_str), min_len
+            )
+    return None
+
+
+class FastStutterSession:
+    """Caches homopolymer runs and compiled plans for hot templates in ``cycle_branching`` mode."""
+
+    def __init__(
+        self,
+        table: StutterTable,
+        amplicons: Sequence[str],
+        amp_runs: Sequence[RunTuple],
+        runs_fn: Callable[[str], RunTuple],
+    ) -> None:
+        self.table = table
+        self.min_len = table.min_len
+        self.runs_fn = runs_fn
+        self.amp_runs_by_seq: dict[str, RunTuple] = dict(zip(amplicons, amp_runs, strict=True))
+        self.entry_caches: dict[str, dict[tuple[str, int], _EntrySpec]] = {"+": {}, "-": {}}
+        self._variant_runs: dict[tuple[int, int], RunTuple] = {
+            (idx, 0): r for idx, r in enumerate(amp_runs)
+        }
+        self._seen: dict[tuple[int, int], int] = {}
+        self._plans: dict[tuple[int, int, str], FastPlan] = {}
+
+    def apply(
+        self,
+        seq: str,
+        strand: str,
+        rng: random.Random,
+        edit_factory: Callable[[int, str, int, int], _EditT],
+        *,
+        runs: RunTuple | None = None,
+        cache_key: tuple[int, int] | None = None,
+    ) -> tuple[str, tuple[_EditT, ...]]:
+        """Apply fast stutter, compiling only wild-type and repeated clonal templates."""
+        if cache_key is not None:
+            seen = self._seen.get(cache_key, 0) + 1
+            self._seen[cache_key] = seen
+            if seen >= 4 or cache_key[1] == 0:
+                pkey = (cache_key[0], cache_key[1], strand)
+                plan = self._plans.get(pkey)
+                if plan is None:
+                    tpl_runs = self._variant_runs.get(cache_key)
+                    if tpl_runs is None:
+                        tpl_runs = runs if runs is not None else self.runs_fn(seq)
+                        self._variant_runs[cache_key] = tpl_runs
+                    plan = compile_stutter_plan(
+                        tpl_runs, self.table, strand, self.entry_caches[strand]
+                    )
+                    self._plans[pkey] = plan
+                return apply_compiled_stutter(seq, plan, rng, edit_factory)
+            if runs is None:
+                runs = self._variant_runs.get(cache_key)
+                if runs is None:
+                    runs = self.runs_fn(seq)
+                    if seen >= 2:
+                        self._variant_runs[cache_key] = runs
+        elif runs is None:
+            runs = self.runs_fn(seq)
+        return apply_stutter_uncached(
+            seq, runs, self.table, strand, rng, self.entry_caches[strand], edit_factory
+        )
+
+
+def sample_branching_for_model(
+    amplicon: str,
+    bounds: Sequence[int],
+    count: int,
+    model: MoleculeModel,
+    canonical_flags: Sequence[bool] | None,
+    rng: random.Random,
+) -> PcrBranchingSample:
+    """Run ``sample_pcr_branching`` using parameters from ``model``."""
+    return sample_pcr_branching(
+        amplicon,
+        bounds,
+        count,
+        pcr_cycles=model.pcr_cycles,
+        pcr_cycle_efficiency=model.pcr_cycle_efficiency,
+        pcr_initial_templates=model.pcr_initial_templates,
+        pcr_slip_rate_per_cycle=model.pcr_slip_rate_per_cycle,
+        unit_stutter_pmf=model.unit_stutter_pmf,
+        interior_margin=model.unit_stutter_interior_margin,
+        skip_noncanonical=model.unit_stutter_skip_noncanonical,
+        rng=rng,
+        canonical_flags=canonical_flags,
+    )
+
+
+def resolve_amplicon_slot(
+    amplicon: str,
+    partner: str | None,
+    slot_idx: int,
+    hap_idx: int,
+    model: MoleculeModel,
+    *,
+    bounds_self: Sequence[int] | None,
+    bounds_partner: Sequence[int] | None,
+    partner_picker: Callable[[], tuple[str | None, Sequence[int] | None]] | None,
+    canonical_flags: Sequence[bool] | None,
+    branch_sample: PcrBranchingSample | None,
+    full_runs: RunTuple | None,
+    amp_runs_by_seq: Mapping[str, RunTuple],
+    min_len: int,
+    rng: random.Random,
+) -> tuple[str, str, str, RunTuple | None, tuple[int, int] | None]:
+    """Build one amplicon product slot and propagate its homopolymer runs."""
+    kind, seq, detail = choose_pcr_product(
+        amplicon,
+        partner,
+        smear_rate=model.smear_rate,
+        smear_junction_beta=model.smear_junction_beta,
+        smear_min_keep=model.smear_min_keep,
+        chimera_rate=model.chimera_rate,
+        chimera_mode=model.chimera_mode,
+        concatemer_rate=model.concatemer_rate,
+        rng=rng,
+        bounds_self=bounds_self,
+        bounds_partner=bounds_partner,
+        partner_picker=partner_picker,
+    )
+    mol_runs: RunTuple | None = None
+    cache_key: tuple[int, int] | None = None
+    if kind == "full":
+        if branch_sample is not None:
+            lid, seq, detail = branch_sample.get_with_id(slot_idx)
+            if detail:
+                kind = "smear"
+            cache_key = (hap_idx, lid)
+            if lid == 0:
+                mol_runs = full_runs
+        else:
+            if (
+                model.pcr_stutter_mode == "independent"
+                and model.unit_stutter_rate
+                and bounds_self is not None
+            ):
+                slipped = unit_stutter(
+                    amplicon,
+                    bounds_self,
+                    model.unit_stutter_rate,
+                    model.unit_stutter_pmf,
+                    rng,
+                    interior_margin=model.unit_stutter_interior_margin,
+                    skip_noncanonical=model.unit_stutter_skip_noncanonical,
+                    canonical_flags=canonical_flags,
+                )
+                if slipped:
+                    kind, (seq, detail) = "smear", slipped
+            if seq is amplicon:
+                mol_runs = full_runs
+                cache_key = (hap_idx, 0)
+    elif full_runs is not None:
+        mol_runs = runs_for_pcr_product(
+            kind, seq, detail, amplicon, partner, full_runs, amp_runs_by_seq, min_len
+        )
+    return kind, seq, detail, mol_runs, cache_key
+
+
+def iter_offtarget_specs(
+    sources: Sequence[tuple[int, int, str]],
+    n_off: int,
+    median_bp: int,
+    sigma: float,
+    min_len: int,
+    runs_fn: Callable[[str], RunTuple] | None,
+    rng: random.Random,
+) -> Iterator[tuple[int, str, tuple[int, int], RunTuple | None]]:
+    """Yield ``(hap, piece, span, runs)`` for ``n_off`` off-target molecules."""
+    weights = [len(s[2]) for s in sources]
+    src_runs = [runs_fn(s[2]) for s in sources] if runs_fn is not None else None
+    src_ends = [[r[1] for r in sr] for sr in src_runs] if src_runs is not None else None
+    src_indices = range(len(sources))
+    log_median = math.log(median_bp)
+    for _ in range(n_off):
+        s_idx = rng.choices(src_indices, weights=weights)[0]
+        hap, src_start, src_seq = sources[s_idx]
+        length = min(len(src_seq), max(1, round(rng.lognormvariate(log_median, sigma))))
+        start = rng.randrange(0, len(src_seq) - length + 1)
+        piece = src_seq[start : start + length]
+        span = (src_start + start, src_start + start + length)
+        off_runs = (
+            slice_homopolymer_runs(src_runs[s_idx], src_ends[s_idx], start, length, min_len)
+            if src_runs is not None and src_ends is not None
+            else None
+        )
+        yield hap, piece, span, off_runs
+
+
+def validate_pcr_model_fields(model: MoleculeModel) -> None:
+    """Validate PCR realism and Galton-Watson cycle-branching fields on ``MoleculeModel``."""
+    for name in ("pcr_cycle_efficiency", "pcr_slip_rate_per_cycle"):
+        value = getattr(model, name)
+        if isinstance(value, bool) or not 0.0 <= value <= 1.0:
+            raise ValueError(f"{name} must be in [0, 1], got {value}")
+    for int_name in ("unit_stutter_interior_margin", "pcr_cycles", "pcr_initial_templates"):
+        val = getattr(model, int_name)
+        min_val = 0 if int_name == "unit_stutter_interior_margin" else 1
+        if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+            raise ValueError(f"{int_name} must be an integer >= {min_val}, got {val!r}")
+    if not isinstance(model.unit_stutter_skip_noncanonical, bool):
+        raise ValueError(
+            "unit_stutter_skip_noncanonical must be a boolean, "
+            f"got {model.unit_stutter_skip_noncanonical!r}"
+        )
+    if model.chimera_mode not in CHIMERA_MODES:
+        raise ValueError(f"chimera_mode must be one of {CHIMERA_MODES}, got {model.chimera_mode!r}")
+    if model.pcr_stutter_mode not in PCR_STUTTER_MODES:
+        raise ValueError(
+            f"pcr_stutter_mode must be one of {PCR_STUTTER_MODES}, got {model.pcr_stutter_mode!r}"
+        )
+    if model.pcr_stutter_mode == "cycle_branching" and model.unit_stutter_rate > 0.0:
+        raise ValueError(
+            "unit_stutter_rate must be 0 when pcr_stutter_mode == 'cycle_branching'; "
+            "use pcr_slip_rate_per_cycle instead"
+        )
