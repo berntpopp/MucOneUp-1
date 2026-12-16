@@ -123,12 +123,7 @@ def test_apply_rejects_overlay_that_breaks_section_schema(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize("name", list_builtin_profiles())
 def test_builtin_profiles_load(name: str) -> None:
-    try:
-        profile = load_read_profile(name)
-    except ValueError as exc:
-        if "unknown error model keys: ['rng_mode']" in str(exc):
-            pytest.skip(f"{name} requires up-fast-rng errors.rng_mode support")
-        raise
+    profile = load_read_profile(name)
     assert profile.name == name
     assert profile.provenance.get("source")
 
@@ -487,21 +482,12 @@ def test_wave1_pcr_profiles_validate_contract(
     assert raw["molecules"]["pcr_initial_templates"] >= 1
     assert 0.0 < raw["molecules"]["pcr_slip_rate_per_cycle"] <= 1.0
 
-    # Validate through load_read_profile + apply_read_profile (stripping rng_mode only if
-    # EmpiricalErrorModel has not yet merged up-fast-rng's rng_mode support).
-    try:
-        profile = load_read_profile(name)
-    except ValueError as exc:
-        if "unknown error model keys: ['rng_mode']" not in str(exc):
-            raise
-        stripped = json.loads(json.dumps(raw))
-        stripped["errors"].pop("rng_mode")
-        profile = load_read_profile(str(_write(tmp_path, stripped)))
-
+    profile = load_read_profile(name)
     assert profile.molecules.stutter is not None
     assert profile.molecules.stutter.fallback is not None
     assert profile.molecules.pcr_stutter_mode == "cycle_branching"
     assert profile.errors is not None
+    assert profile.errors.rng_mode == "skip_blake2b_v2"
     assert profile.errors.total_rate <= max_total_rate
 
     repo_cfg = json.loads((Path(__file__).resolve().parents[2] / "config.json").read_text())

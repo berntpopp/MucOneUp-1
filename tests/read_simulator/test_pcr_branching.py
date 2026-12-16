@@ -298,3 +298,111 @@ def test_binomial_and_hypergeometric_helpers() -> None:
     assert all(0 <= sub.get(k, 0) <= v for k, v in counts.items())
     assert _downsample_counts(counts, 350, 350, rng) == counts
     assert _downsample_counts(counts, 350, 0, rng) == {}
+    assert _draw_binomial(100, 1e-320, rng) == 0
+
+
+def test_cycle_branching_rejects_nonzero_unit_stutter_rate() -> None:
+    with pytest.raises(ValueError, match="unit_stutter_rate must be 0"):
+        MoleculeModel.from_dict(
+            {
+                "pcr_stutter_mode": "cycle_branching",
+                "unit_stutter_rate": 0.001,
+                "unit_stutter_pmf": {"-1": 1.0},
+            }
+        )
+
+
+def test_branching_event_records_unit_count_and_bp_len() -> None:
+    from muc_one_up.read_simulator.pcr_branching import BranchingEvent, PcrLineage, _mutate_lineage
+
+    bounds = [0, 60, 120, 180, 240, 300]
+    # Simulate a +1 duplication of unit 2 -> (0, 1, 2, 2, 3, 4), then a -2 deletion across (2, 2).
+    parent = PcrLineage(
+        units=(0, 1, 2, 2, 3, 4),
+        flags=(True,) * 6,
+        events=(BranchingEvent(k=1, start=120, end=180, unit_count=1, bp_len=60),),
+    )
+    child = _mutate_lineage(
+        parent, bounds, (-2,), (1.0,), margin=1, skip_noncanonical=False, rng=random.Random(2)
+    )
+    assert child is not None
+    last = child.events[-1]
+    assert last.k == -2
+    assert last.unit_count == 2
+    assert last.bp_len == 120
+    assert bounds[1] <= last.start < last.end <= bounds[-2]
+
+
+def test_join_and_slice_homopolymer_runs_match_reference() -> None:
+    from muc_one_up.read_simulator.molecules import homopolymer_runs
+    from muc_one_up.read_simulator.pcr_branching import (
+        join_homopolymer_runs,
+        slice_homopolymer_runs,
+    )
+
+    rng = random.Random(2026)
+    alphabet = "ACGTacgtN"
+    for min_len in (1, 2, 3):
+        for _ in range(150):
+            left = "".join(rng.choices(alphabet, k=rng.randint(0, 60)))
+            right = "".join(rng.choices(alphabet, k=rng.randint(0, 60)))
+            cut_l = rng.randint(0, len(left))
+            cut_r = rng.randint(0, len(right))
+            joined = left[:cut_l] + right[cut_r:]
+            r_left = tuple(homopolymer_runs(left, min_len))
+            r_right = tuple(homopolymer_runs(right, min_len))
+            assert join_homopolymer_runs(joined, r_left, cut_l, r_right, cut_r, min_len) == tuple(
+                homopolymer_runs(joined, min_len)
+            )
+
+            if left:
+                start = rng.randint(0, len(left) - 1)
+                length = rng.randint(0, len(left) - start)
+                ends = [r[1] for r in r_left]
+                assert slice_homopolymer_runs(r_left, ends, start, length, min_len) == tuple(
+                    homopolymer_runs(left[start : start + length], min_len)
+                )
+
+
+def test_fast_compiled_and_uncached_stutter_match_reference_distribution() -> None:
+    from muc_one_up.read_simulator.molecules import HpEdit, apply_stutter, homopolymer_runs
+    from muc_one_up.read_simulator.pcr_branching import (
+        apply_compiled_stutter,
+        apply_stutter_uncached,
+        compile_stutter_plan,
+    )
+    from muc_one_up.read_simulator.read_profiles import load_read_profile
+
+    table = load_read_profile("ont_r10_sup_amplicon_v6").molecules.stutter
+    assert table is not None
+    seq = "TTTTT" + (UNIT * 12) + "GGGGG"
+    runs = tuple(homopolymer_runs(seq, table.min_len))
+    caches: dict[str, dict[tuple[str, int], tuple[float, tuple[int, ...], tuple[float, ...]]]] = {
+        "+": {},
+        "-": {},
+    }
+    n_trials = 3000
+    for strand in ("+", "-"):
+        plan = compile_stutter_plan(runs, table, strand, caches[strand])
+        ref_counts: Counter[tuple[str, int, int]] = Counter()
+        fast_counts: Counter[tuple[str, int, int]] = Counter()
+        uncached_counts: Counter[tuple[str, int, int]] = Counter()
+        rng_ref = random.Random(101)
+        rng_fast = random.Random(202)
+        rng_unc = random.Random(303)
+        for _ in range(n_trials):
+            _, e_ref = apply_stutter(seq, table, strand, rng_ref, runs=runs)
+            _, e_fast = apply_compiled_stutter(seq, plan, rng_fast, HpEdit)
+            _, e_unc = apply_stutter_uncached(
+                seq, runs, table, strand, rng_unc, caches[strand], HpEdit
+            )
+            for e in e_ref:
+                ref_counts[(e.base, e.true_len, e.new_len - e.true_len)] += 1
+            for e in e_fast:
+                fast_counts[(e.base, e.true_len, e.new_len - e.true_len)] += 1
+            for e in e_unc:
+                uncached_counts[(e.base, e.true_len, e.new_len - e.true_len)] += 1
+        for key in (("C", 7, -1), ("C", 7, 1), ("C", 4, -1), ("G", 3, -1)):
+            exp = ref_counts[key] / n_trials
+            assert fast_counts[key] / n_trials == pytest.approx(exp, abs=0.15)
+            assert uncached_counts[key] / n_trials == pytest.approx(exp, abs=0.15)

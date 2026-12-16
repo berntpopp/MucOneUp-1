@@ -5,8 +5,11 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import random
 import re
+import sys
+import threading
 import time
 from collections import Counter
 from dataclasses import replace
@@ -14,19 +17,22 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 
 from muc_one_up.read_simulator.amplicon_common import AmpliconPrep, simulate_truth_tracked_amplicons
 from muc_one_up.read_simulator.amplicon_pipeline import simulate_amplicon_reads_pipeline
 from muc_one_up.read_simulator.empirical_errors import (
     EmpiricalErrorModel,
-    _scan_gaps_np,
-    _scan_gaps_regex,
+    _scan_prot_np,
+    _scan_prot_regex,
     apply_errors,
 )
 from muc_one_up.read_simulator.molecule_pipeline import (
     EmpiricalSequencer,
     PbsimRun,
+    _can_use_multiprocessing,
+    _effective_workers,
     molecule_rng_seed,
     sequencer_for,
     simulate_molecule_reads,
@@ -160,7 +166,7 @@ def test_read_profile_calibration_and_pcr_branching_schema_contract(tmp_path: Pa
             load_read_profile(str(bad_path))
 
 
-def test_scan_gaps_np_matches_regex_on_edge_cases() -> None:
+def test_scan_prot_np_matches_regex_on_edge_cases() -> None:
     rng = random.Random(7)
     cases = [
         "",
@@ -176,7 +182,15 @@ def test_scan_gaps_np_matches_regex_on_edge_cases() -> None:
     ]
     for seq in cases:
         for min_len in (2, 3, 5):
-            assert _scan_gaps_np(seq, min_len) == _scan_gaps_regex(seq, min_len)
+            p1, e1, u1 = _scan_prot_np(seq, min_len)
+            p2, e2, u2 = _scan_prot_regex(seq, min_len)
+            if p1 is None:
+                assert p2 is None and e1 is None and e2 is None
+            else:
+                assert p2 is not None and e1 is not None and e2 is not None
+                assert np.array_equal(p1, p2)
+                assert np.array_equal(e1, e2)
+                assert np.array_equal(u1[p1], u2[p2])
 
     # Non-ASCII fallback path works cleanly without failing encode("ascii")
     non_ascii_model = EmpiricalErrorModel(
@@ -184,6 +198,14 @@ def test_scan_gaps_np_matches_regex_on_edge_cases() -> None:
     )
     read, qual = apply_errors("ACGTüGGGTTT", non_ascii_model, random.Random(1))
     assert read == "ACGTüGGGTTT" and len(qual) == len(read)
+
+    # Subnormal rate (log1p(-p) == -0.0 / non-finite reciprocal) must not divide by zero or overflow
+    subnormal_model = EmpiricalErrorModel(
+        1e-320, 0.0, 0.0, {1: 1.0}, {1: 1.0}, read_error_sigma=0.0, rng_mode="skip_blake2b_v2"
+    )
+    ev_sub: Counter[str] = Counter()
+    read_sub, qual_sub = apply_errors("ACGTTTTGCA", subnormal_model, random.Random(1), ev_sub)
+    assert read_sub == "ACGTTTTGCA" and len(qual_sub) == 10 and ev_sub["exposed"] == 6
 
 
 def test_skip_mode_protects_homopolymers_and_guards_neighbors() -> None:
@@ -357,7 +379,7 @@ def test_skip_blake2b_v2_tiny_batch_avoids_pool_and_handles_unseeded(tmp_path: P
 
     model = EmpiricalErrorModel.from_dict({**_BASE_ERRORS, "rng_mode": "skip_blake2b_v2"})
     mols = [Molecule(i + 1, 1, "full", "+", "ACGTACGT" * 20, 0, 160) for i in range(40)]
-    with patch("muc_one_up.read_simulator.molecule_pipeline.ProcessPoolExecutor") as pool_cls:
+    with patch("muc_one_up.read_simulator.molecule_pipeline._iter_parallel_applied") as par_fn:
         fq_s = tmp_path / "tiny_s.fq"
         tsv_s = tmp_path / "tiny_s.tsv.gz"
         EmpiricalSequencer(model, workers=4).sequence_to_outputs(
@@ -366,11 +388,34 @@ def test_skip_blake2b_v2_tiny_batch_avoids_pool_and_handles_unseeded(tmp_path: P
         EmpiricalSequencer(model, workers=4).sequence_to_outputs(
             mols, tmp_path / "tiny_l.fq", tmp_path / "tiny_l.tsv.gz", "t", 5
         )
-        pool_cls.assert_not_called()
+        par_fn.assert_not_called()
     assert fq_s.read_bytes() == (tmp_path / "tiny_l.fq").read_bytes()
 
-    # Unseeded run (seed=None) succeeds across >= 256 molecules with workers=2
+    # Multi-threaded + <stdin> safely falls back to sequential without BrokenProcessPool
+    fake_main = SimpleNamespace(__file__="<stdin>")
+    with (
+        patch.dict(sys.modules, {"__main__": fake_main}),
+        patch.object(threading, "active_count", return_value=2),
+    ):
+        assert not _can_use_multiprocessing()
+        assert _effective_workers(4, 5000) == 1
+        assert _effective_workers(4, None) == 1
+
+    # Multi-threaded (non-stdin) routes through ProcessPoolExecutor (forkserver) cleanly
     mols_big = [Molecule(i + 1, 1, "full", "+", "ACGTACGT" * 20, 0, 160) for i in range(280)]
+    fq_mt = tmp_path / "mt.fq"
+    tsv_mt = tmp_path / "mt.tsv.gz"
+    with patch.object(threading, "active_count", return_value=2):
+        n_mt = EmpiricalSequencer(model, workers=2).sequence_to_outputs(
+            mols_big, fq_mt, tsv_mt, "u", 17
+        )
+    fq_1w = tmp_path / "1w.fq"
+    n_1w = EmpiricalSequencer(model, workers=1).sequence_to_outputs(
+        mols_big, fq_1w, tmp_path / "1w.tsv.gz", "u", 17
+    )
+    assert n_mt == n_1w == 280 and fq_mt.read_bytes() == fq_1w.read_bytes()
+
+    # Unseeded run (seed=None) succeeds across >= 256 molecules with workers=2
     fq_none = tmp_path / "unseeded.fq"
     tsv_none = tmp_path / "unseeded.tsv.gz"
     n = EmpiricalSequencer(model, workers=2).sequence_to_outputs(
@@ -421,14 +466,27 @@ def test_sequencer_for_resolves_threads_and_pipelines_wire_empirical(tmp_path: P
             }
         )
     )
+    cpu_cap = os.cpu_count() or 1
     pbsim = PbsimRun("pbsim", "samtools", "errhmm", "m.model", threads=4)
     seq_pb = sequencer_for(
         {"read_model": {"profile": str(p)}, "pacbio_params": {"threads": 2}}, pbsim
     )
-    assert isinstance(seq_pb, EmpiricalSequencer) and seq_pb.workers == 2
+    assert isinstance(seq_pb, EmpiricalSequencer) and seq_pb.workers == min(2, cpu_cap)
 
     seq_tools = sequencer_for({"read_model": {"profile": str(p)}, "tools": {"workers": 3}}, pbsim)
-    assert isinstance(seq_tools, EmpiricalSequencer) and seq_tools.workers == 3
+    assert isinstance(seq_tools, EmpiricalSequencer) and seq_tools.workers == min(3, cpu_cap)
+
+    # Workers are capped by os.cpu_count() and adaptive batch sizing avoids oversubscription
+    with patch("os.cpu_count", return_value=4):
+        seq_capped = sequencer_for(
+            {"read_model": {"profile": str(p)}, "pacbio_params": {"threads": 64}}, pbsim
+        )
+        assert isinstance(seq_capped, EmpiricalSequencer) and seq_capped.workers == 4
+        assert _effective_workers(4, 100) == 1
+        assert _effective_workers(4, 400) == 2
+        assert _effective_workers(4, 6000) == 2
+        assert _effective_workers(4, 12000) == 4
+        assert _effective_workers(4, None) == 2
 
     # End-to-end PacBio empirical simulation without model_type/model_file in pacbio_params
     fwd = "GGAGAAAAGGAGACTTCGGCTACCCAG"
