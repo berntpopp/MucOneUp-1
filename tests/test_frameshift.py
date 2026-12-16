@@ -261,6 +261,11 @@ def test_late_vntr_dupc55_toxic_detection_and_stats_parity(
         repeats_dict=full_config["repeats"],
     )
     orf_stats = json.loads((tmp_path / "late_dupc55.orf_stats.json").read_text(encoding="utf-8"))
+    fs_stats = json.loads((tmp_path / "late_dupc55.muc1_fs_stats.json").read_text(encoding="utf-8"))
+
+    # orf_stats.json must stay a flat dict[orf_header, metrics] for backwards compatibility.
+    assert "muc1_fs_summary" not in orf_stats
+    assert all("toxic_flag" in m for m in orf_stats.values())
 
     # Mutant ORF must now be flagged toxic (fixing the late-VNTR false negative!)
     hap1_orfs = [v for k, v in orf_stats.items() if k.startswith("hap1_ORF.")]
@@ -270,8 +275,7 @@ def test_late_vntr_dupc55_toxic_detection_and_stats_parity(
     assert hap1_orfs[0]["toxic_flag"] == 1.0
     assert hap2_orfs[0]["toxic_flag"] == 0.0
 
-    # orf_stats.json muc1_fs_summary must match simulation_stats.json exactly on all key fields
-    orf_fs = orf_stats["muc1_fs_summary"]
+    # Both per-ORF exon2_frameshift and companion muc1_fs_stats.json must match simulation_stats.json.
     for key in (
         "produces_muc1_fs",
         "reading_frame_shift",
@@ -287,8 +291,11 @@ def test_late_vntr_dupc55_toxic_detection_and_stats_parity(
         "ptc_offset_post_vntr_bp",
         "exploratory_research_use_only",
     ):
-        assert orf_fs[key] == sim_fs[key], (
-            f"Mismatch on {key}: orf={orf_fs[key]} vs sim={sim_fs[key]}"
+        assert fs_stats[key] == sim_fs[key], (
+            f"Mismatch on companion {key}: {fs_stats[key]} vs sim={sim_fs[key]}"
+        )
+        assert hap1_orfs[0]["exon2_frameshift"][key] == sim_fs[key], (
+            f"Mismatch on per-ORF {key}: {hap1_orfs[0]['exon2_frameshift'][key]} vs sim={sim_fs[key]}"
         )
 
 
@@ -471,3 +478,165 @@ def test_exon2_no_intronic_readthrough_on_simulated_wt(full_config: dict) -> Non
     assert summary["ptc_in_exon2"] is False
     assert summary["mut_allele_repeats"] is None
     assert summary["wt_allele_repeats"] == 40
+
+
+def test_dp_segmentation_avoids_repeat7_phase_lock_across_mutations_and_snps(
+    full_config: dict,
+) -> None:
+    """DP segmentation must never lock onto shifted Repeat 7 (+42 bp) on mutations/SNPs."""
+    from itertools import pairwise
+
+    from muc_one_up.analysis.frameshift import segment_vntr_unit_bounds
+
+    repeats = full_config["repeats"]
+    repeat_seqs = {s.upper() for s in repeats.values()}
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+
+    # 1. delGCCCA (55 bp), bigDel (34 bp), ins25bp (85 bp), dupA (61 bp) on X+X
+    for mut_name, expected_len in [
+        ("delGCCCA", 55),
+        ("bigDel", 34),
+        ("ins25bp", 85),
+        ("dupA", 61),
+    ]:
+        hr = _build_uniform_x_haplotype(full_config, n_repeats=16, mut_pos=8, mut_name=mut_name)
+        vntr = hr.sequence[len(left) : len(hr.sequence) - len(right)]
+        bounds = segment_vntr_unit_bounds(vntr, repeat_seqs, unit_len=60)
+        unit_lens = [b - a for a, b in pairwise(bounds)]
+        assert unit_lens == [60] * 7 + [expected_len] + [60] * 8, mut_name
+
+    # 2. Single SNP at pos 10 inside X flanked by X+X
+    x_seq = repeats["X"].upper()
+    alt = "T" if x_seq[10] != "T" else "A"
+    snp_x = x_seq[:10] + alt + x_seq[11:]
+    vntr_snp = "".join(
+        [repeats[s] for s in ["1", "2", "3", "4", "5", "X"]]
+        + [snp_x]
+        + [repeats[s] for s in ["X", "X", "6", "7", "8", "9"]]
+    )
+    assert segment_vntr_unit_bounds(vntr_snp, repeat_seqs, unit_len=60) == list(
+        range(0, 13 * 60 + 1, 60)
+    )
+
+    # 3. Multi-mutation delGCCCA@8 + dupC@11 must keep exact unit bounds
+    hr_base = _build_uniform_x_haplotype(full_config, n_repeats=16)
+    m1, _ = apply_mutations(full_config, [hr_base], "delGCCCA", [MutationTarget(1, 8)])
+    m2, _ = apply_mutations(full_config, m1, "dupC", [MutationTarget(1, 11)])
+    vntr_multi = m2[0].sequence[len(left) : len(m2[0].sequence) - len(right)]
+    bounds_m = segment_vntr_unit_bounds(vntr_multi, repeat_seqs, unit_len=60)
+    assert [b - a for a, b in pairwise(bounds_m)] == ([60] * 7 + [55, 60, 60, 61] + [60] * 5)
+
+
+@pytest.mark.parametrize(
+    ("repeat_sym", "mut_name"),
+    [("A", "insC_pos23"), ("A", "ins25bp"), ("C", "ins16bp"), ("X", "dupA")],
+)
+def test_fasta_only_frameshift_matches_chain_on_interior_insertions(
+    full_config: dict, repeat_sym: str, mut_name: str
+) -> None:
+    """FASTA-only analyze_exon2_frameshift must match chain-based muc1_fs_vntr_aa."""
+    repeats = full_config["repeats"]
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+    syms = ["1", "2", "3", "4", "5", "X", "X", repeat_sym, "X", "X", "X", "X", "6", "7", "8", "9"]
+    hr = HaplotypeResult(
+        left + "".join(repeats[s] for s in syms) + right, [RepeatUnit(s) for s in syms]
+    )
+    mut_hr = apply_mutations(full_config, [hr], mut_name, [MutationTarget(1, 8)])[0][0]
+    vntr = mut_hr.sequence[len(left) : len(mut_hr.sequence) - len(right)]
+
+    r_chain = analyze_exon2_frameshift(
+        vntr,
+        right,
+        repeat_chain=mut_hr.chain,
+        repeat_lengths=mut_hr._repeat_lengths,
+        repeats_dict=repeats,
+    )
+    r_fasta = analyze_exon2_frameshift(vntr, right, repeats_dict=repeats)
+    assert r_fasta == r_chain
+
+
+def test_repeat9_final_base_snp_preserves_produces_muc1_fs(full_config: dict) -> None:
+    """A SNP at vntr[-1] (A->G) changes the junction codon S->G but keeps the 30-aa MUC1-fs tail."""
+    from muc_one_up.analysis.frameshift import MUC1FS_TAIL_CORE_AA
+
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+    dupc = _build_uniform_x_haplotype(full_config, n_repeats=30, mut_pos=15, mut_name="dupC")
+    vntr = dupc.sequence[len(left) : len(dupc.sequence) - len(right)]
+    assert vntr[-1].upper() == "A"
+    vntr_snp = vntr[:-1] + "G"
+
+    res = analyze_exon2_frameshift(
+        vntr_snp,
+        right,
+        repeat_chain=dupc.chain,
+        repeat_lengths=[60] * 14 + [61] + [60] * 15,
+        repeats_dict=full_config["repeats"],
+    )
+    assert res.produces_muc1_fs is True
+    assert res.ptc_offset_post_vntr_bp == MUC1FS_PTC_OFFSET_BP
+    assert res.fs_peptide_tail == "G" + MUC1FS_TAIL_CORE_AA
+    assert res.muc1_fs_vntr_aa == 300
+
+
+def test_non_muc1_fasta_emits_no_fabricated_exon2_frameshift(
+    full_config: dict, tmp_path: Path
+) -> None:
+    """An unrelated >=20 kb FASTA without Exon-2 GTGAGT must not emit MUC1-fs stats."""
+    left = full_config["constants"]["hg38"]["left"]
+    right = full_config["constants"]["hg38"]["right"]
+    fa = tmp_path / "non_muc1.fa"
+    fa.write_text(">rec1\nATG" + ("GCT" * 7000) + "TAA\n", encoding="utf-8")
+
+    run_orf_analysis_standalone(
+        input_fasta=str(fa),
+        out_dir=str(tmp_path),
+        out_base="non_muc1",
+        orf_min_aa=100,
+        left_const=left,
+        right_const=right,
+        toxic_config=full_config["toxic_protein_detection"],
+        repeats_dict=full_config["repeats"],
+    )
+    assert not (tmp_path / "non_muc1.muc1_fs_stats.json").exists()
+    orf_stats = json.loads((tmp_path / "non_muc1.orf_stats.json").read_text(encoding="utf-8"))
+    assert orf_stats and all("exon2_frameshift" not in m for m in orf_stats.values())
+
+
+def test_sweep_mutation_positions_works_with_mutated_structure_file(tmp_path: Path) -> None:
+    """A structure file carrying a '# mutation:' header must not conflict with --sweep-mutation-positions."""
+    struct_file = tmp_path / "mutated.vntr_structure.txt"
+    struct_file.write_text(
+        "# mutation: dupC targets: 1,10\n"
+        "haplotype_1\t"
+        + "-".join(["1", "2", "3", "4", "5"] + ["X"] * 15 + ["6", "7", "8", "9"])
+        + "\n"
+        "haplotype_2\t"
+        + "-".join(["1", "2", "3", "4", "5"] + ["X"] * 12 + ["6", "7", "8", "9"])
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "sweep_from_struct"
+    res = CliRunner().invoke(
+        cli,
+        [
+            "--config",
+            str(CONFIG_PATH),
+            "simulate",
+            "--input-structure",
+            str(struct_file),
+            "--mutation-name",
+            "dupC",
+            "--sweep-mutation-positions",
+            "8,12",
+            "--out-base",
+            "ss",
+            "--out-dir",
+            str(out_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    summary = json.loads((out_dir / "ss.sweep_summary.json").read_text(encoding="utf-8"))
+    assert [p["frameshift_repeat_index"] for p in summary["positions"]] == [8, 12]

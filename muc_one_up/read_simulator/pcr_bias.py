@@ -188,9 +188,8 @@ class PCRBiasModel:
             import numpy as np
 
             rng = np.random.default_rng(seed)
-            w_sum = sum(weights)
-            base_pool = 1000 * len(allele_lengths)
-            counts = [max(1, round(base_pool * w / w_sum)) if w > 0 else 0 for w in weights]
+            max_w = max(weights)
+            counts = [max(1, round(1000 * w / max_w)) if w > 0 else 0 for w in weights]
             for idx, eff in enumerate(efficiencies):
                 if counts[idx] == 0:
                     continue

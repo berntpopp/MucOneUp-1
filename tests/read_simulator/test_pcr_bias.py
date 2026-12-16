@@ -220,3 +220,11 @@ class TestMultiAlleleWeightedSplit:
         model = PCRBiasModel.from_preset("no_bias")
         with pytest.raises(ValueError, match=match):
             model.compute_multi_allele_split(100, [2000, 3000, 4000], allele_weights=weights)
+
+    def test_stochastic_multi_allele_no_int64_overflow_at_max_cycles(self) -> None:
+        """Max allowed cycles=54 must not overflow int64 even for [1, 0, 0] weights."""
+        model = PCRBiasModel(e_max=1.0, alpha=0.0, cycles=54, stochastic=True)
+        counts = model.compute_multi_allele_split(
+            100, [2000, 2000, 2000], allele_weights=[1.0, 0.0, 0.0], seed=1
+        )
+        assert counts == [100, 0, 0]

@@ -174,6 +174,27 @@ class TestExtractAndPrepare:
         assert len(prep.amplicon_sequences) == 3
         assert prep.allele_templates == []
 
+    def test_zero_weight_allele_skips_legacy_template_generation(
+        self, diploid_fasta_with_primers, tmp_path, muc1_primers
+    ):
+        """Legacy generate_templates=True must skip 0-count weighted alleles instead of crashing."""
+        from muc_one_up.read_simulator.amplicon_common import extract_and_prepare_amplicons
+
+        prep = extract_and_prepare_amplicons(
+            input_fa=str(diploid_fasta_with_primers),
+            forward_primer=muc1_primers["forward"],
+            reverse_primer=muc1_primers["reverse"],
+            total_coverage=50,
+            work_dir=tmp_path,
+            pcr_bias_config={"preset": "no_bias"},
+            generate_templates=True,
+            allele_weights=[1.0, 0.0],
+        )
+        assert prep.allele_coverages == [50, 0]
+        assert len(prep.allele_templates) == 1
+        assert prep.allele_templates[0].name == "template_hap1.fa"
+        assert not (tmp_path / "template_hap2.fa").exists()
+
 
 class TestTruthTrackedHelpers:
     """Shared truth-tracked helpers used by both amplicon pipelines (#100, #103)."""
@@ -303,6 +324,45 @@ class TestTruthTrackedHelpers:
         # Every slipped h1 read preserves the mutated unit and both terminal units
         assert all(mut in m.seq for m in slipped_h1)
         assert all(m.seq.startswith("TT" + a) and m.seq.endswith(a + "TT") for m in slipped_h1)
+
+    def test_zero_count_allele_excluded_from_offtarget_and_chimeras(self, tmp_path):
+        from unittest.mock import patch
+
+        from muc_one_up.read_simulator.amplicon_common import (
+            AmpliconPrep,
+            offtarget_intervals,
+            simulate_truth_tracked_amplicons,
+        )
+        from muc_one_up.read_simulator.molecule_pipeline import PbsimRun
+        from muc_one_up.read_simulator.molecules import MoleculeModel
+
+        # Hap 1 inactive (count=0), hap 2 active (count=50): hap IDs must stay 2!
+        intervals = offtarget_intervals(
+            ["AAAACCCCGGGGTTTT", "GGTTCCCCGGGGTTGG"],
+            ["CCCCGGGG", "CCCCGGGG"],
+            active_counts=[0, 50],
+        )
+        assert intervals and all(i.hap == 2 for i in intervals)
+
+        prep = AmpliconPrep(
+            allele_templates=[],
+            allele_coverages=[100, 0],
+            output_dir=tmp_path,
+            output_base="z",
+            is_diploid=True,
+            amplicon_sequences=["CCCCGGGG", "GGGGCCCC"],
+            haplotype_sequences=["AAAACCCCGGGGTTTT", "TTTTGGGGCCCCAAAA"],
+        )
+        run = PbsimRun("pbsim", "samtools", "qshmm", "m.model")
+        model = MoleculeModel(chimera_rate=0.5, offtarget_frac=0.3, offtarget_median_bp=3)
+        with patch("muc_one_up.read_simulator.amplicon_common.simulate_molecule_reads") as sim:
+            sim.return_value = 143
+            simulate_truth_tracked_amplicons(
+                prep, model, run, tmp_path, tmp_path / "o.fq", tmp_path / "t.tsv.gz", "z", 3
+            )
+        mols = sim.call_args.args[0]
+        assert not any(m.kind == "chimera" for m in mols)
+        assert all(m.hap == 1 for m in mols)
 
 
 class TestParseExpectedProductRange:

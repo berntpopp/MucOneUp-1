@@ -304,19 +304,22 @@ def illumina(
 
 
 def _parse_allele_weights(raw: str | None) -> list[float] | None:
-    """Parse comma-separated non-negative allele weights (e.g. '0.5,0.35,0.15')."""
+    """Parse comma-separated non-negative finite allele weights (e.g. '0.5,0.35,0.15')."""
     if raw is None:
         return None
-    parts = [s.strip() for s in raw.split(",") if s.strip()]
-    if not parts:
+    parts = [s.strip() for s in raw.split(",")]
+    if not raw.strip() or any(not p for p in parts):
         raise click.BadParameter("Provide comma-separated numbers, e.g. '0.5,0.35,0.15'.")
     try:
         weights = [float(p) for p in parts]
     except ValueError as exc:
         raise click.BadParameter(f"Invalid float in --allele-weights '{raw}': {exc}") from exc
-    if any(w < 0.0 for w in weights) or sum(weights) <= 0.0:
-        raise click.BadParameter("Weights must be non-negative with a positive sum.")
-    return weights
+    from ...read_simulator.pcr_bias import validate_allele_weights
+
+    try:
+        return validate_allele_weights(weights, len(weights))
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
 
 
 @reads.command()

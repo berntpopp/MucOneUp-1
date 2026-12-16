@@ -346,6 +346,8 @@ def run_orf_analysis_standalone(
     from Bio.SeqRecord import SeqRecord
 
     from ..analysis.frameshift import (
+        EXON2_3P_LEN_BP,
+        EXON2_SPLICE_DONOR,
         Exon2FrameshiftResult,
         analyze_exon2_frameshift,
         summarize_diploid_frameshift,
@@ -374,6 +376,10 @@ def run_orf_analysis_standalone(
     exon2_results: list[Exon2FrameshiftResult] = []
     exon2_record_ids: list[str] = []
     has_dna_flanks = _is_dna(left_const) and _is_dna(right_const)
+    donor_end = EXON2_3P_LEN_BP + len(EXON2_SPLICE_DONOR)
+    expected_right_prefix = (
+        right_const[:EXON2_3P_LEN_BP].upper() if (has_dna_flanks and right_const) else ""
+    )
 
     for record in records:
         dna_seq = str(record.seq).upper()
@@ -381,12 +387,27 @@ def run_orf_analysis_standalone(
             left_len = len(left_const)
             right_len = len(right_const)
             if len(dna_seq) >= left_len + right_len:
-                vntr_seq = dna_seq[left_len : len(dna_seq) - right_len]
                 right_seq = dna_seq[len(dna_seq) - right_len :]
-                exon2_results.append(
-                    analyze_exon2_frameshift(vntr_seq, right_seq, repeats_dict=repeats_dict)
-                )
-                exon2_record_ids.append(record.id)
+                # Validate genuine MUC1 Exon-2 boundary (Intron-2 GTGAGT splice donor and
+                # >=90% identity across the 324-bp Exon-2 3' coding flank) so unrelated
+                # >=20 kb FASTAs never receive fabricated MUC1-fs metrics.
+                if (
+                    len(right_seq) >= donor_end
+                    and right_seq[EXON2_3P_LEN_BP:donor_end] == EXON2_SPLICE_DONOR
+                    and len(expected_right_prefix) == EXON2_3P_LEN_BP
+                    and sum(
+                        a == b
+                        for a, b in zip(
+                            right_seq[:EXON2_3P_LEN_BP], expected_right_prefix, strict=True
+                        )
+                    )
+                    >= int(0.9 * EXON2_3P_LEN_BP)
+                ):
+                    vntr_seq = dna_seq[left_len : len(dna_seq) - right_len]
+                    exon2_results.append(
+                        analyze_exon2_frameshift(vntr_seq, right_seq, repeats_dict=repeats_dict)
+                    )
+                    exon2_record_ids.append(record.id)
         try:
             orfs = find_orfs_in_memory(
                 seq=dna_seq,
@@ -452,9 +473,36 @@ def run_orf_analysis_standalone(
         )
     )
     if exon2_results:
-        stats["muc1_fs_summary"] = summarize_diploid_frameshift(
-            exon2_results, record_ids=exon2_record_ids
-        )
+        muc1_fs_summary = summarize_diploid_frameshift(exon2_results, record_ids=exon2_record_ids)
+        # Keep orf_stats.json strictly a flat dict[orf_header, metrics] for backwards
+        # compatibility by attaching per-haplotype exon2_frameshift inside matching ORF
+        # records, and write the sample-level summary to a companion JSON file.
+        by_record = {
+            rec_id: {
+                **res.to_dict(),
+                "wt_allele_repeats": muc1_fs_summary["wt_allele_repeats"],
+                "mut_allele_repeats": muc1_fs_summary["mut_allele_repeats"],
+            }
+            for rec_id, res in zip(exon2_record_ids, exon2_results, strict=True)
+        }
+        for orf_header, metrics in stats.items():
+            if not isinstance(metrics, dict):
+                continue
+            token = orf_header.split(maxsplit=1)[0]
+            if "_ORF." in token:
+                rec_id = token.rsplit("_ORF.", 1)[0]
+                if rec_id in by_record:
+                    metrics["exon2_frameshift"] = by_record[rec_id]
+
+        fs_stats_file = out_path / f"{out_base}.muc1_fs_stats.json"
+        try:
+            with fs_stats_file.open("w") as f:
+                json.dump(muc1_fs_summary, f, indent=4)
+        except Exception as e:
+            raise MucOneUpError(
+                f"Failed to write MUC1-fs summary stats to {fs_stats_file}: {e}"
+            ) from e
+        logging.info("MUC1-fs Exon-2 summary stats written: %s", fs_stats_file)
 
     stats_file = out_path / f"{out_base}.orf_stats.json"
     try:

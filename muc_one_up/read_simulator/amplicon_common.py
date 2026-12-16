@@ -199,6 +199,9 @@ def extract_and_prepare_amplicons(
         for i, (amp_result, count) in enumerate(
             zip(amplicon_results, allele_counts, strict=False), 1
         ):
+            if count <= 0:
+                logging.info("  Haplotype %d: 0 copies — skipping template FASTA", i)
+                continue
             template_out = work_dir / f"template_hap{i}.fa"
             generate_template_fasta(amp_result.fasta_path, count, str(template_out))
             template_fastas.append(template_out)
@@ -240,14 +243,24 @@ def truth_tracked_model(config: dict[str, Any], tracking_requested: bool) -> Mol
     return MoleculeModel() if tracking else None
 
 
-def offtarget_intervals(haplotypes: list[str], amplicons: list[str]) -> list[SourceInterval]:
+def offtarget_intervals(
+    haplotypes: list[str],
+    amplicons: list[str],
+    *,
+    active_counts: Sequence[int] | None = None,
+) -> list[SourceInterval]:
     """Flanks outside each haplotype's amplicon, kept separate with haplotype coordinates.
 
     Off-target products must come from real contiguous sequence; joining the
-    flanks would invent a junction that looks like a VNTR deletion.
+    flanks would invent a junction that looks like a VNTR deletion. When
+    ``active_counts`` is provided, haplotypes with ``count <= 0`` (e.g. a
+    zero-weight mosaic allele) are excluded while preserving 1-based haplotype
+    indices of active alleles.
     """
     intervals: list[SourceInterval] = []
     for hap, (seq, amplicon) in enumerate(zip(haplotypes, amplicons, strict=True), start=1):
+        if active_counts is not None and active_counts[hap - 1] <= 0:
+            continue
         pos = seq.find(amplicon)
         if pos < 0:
             raise ValueError(f"amplicon not found in haplotype {hap}")
@@ -305,7 +318,11 @@ def simulate_truth_tracked_amplicons(
     and unit-boundary chimeras.
     """
     offtarget_sources = (
-        offtarget_intervals(prep.haplotype_sequences, prep.amplicon_sequences)
+        offtarget_intervals(
+            prep.haplotype_sequences,
+            prep.amplicon_sequences,
+            active_counts=prep.allele_coverages,
+        )
         if model.offtarget_frac
         else ()
     )

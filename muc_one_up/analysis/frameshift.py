@@ -31,13 +31,11 @@ from ..translate import dna_to_protein
 from ..type_defs import RepeatUnit
 
 EXON1_EXON2_5P_AA_SHORT = 34  # NM_001204285.2 / ENST00000620103.4 (58 + 44 = 102 bp)
-EXON1_EXON2_5P_AA_LONG = 43  # rs4072037 +9aa alternative acceptor (58 + 71 = 129 bp)
 EXON2_3P_LEN_BP = 324  # right_flank[:324], strictly before Intron 2 GTGAGT
 EXON2_SPLICE_DONOR = "GTGAGT"
 MUC1FS_PTC_OFFSET_BP = 92  # 0-based start of canonical TGA in right_flank
 MUC1FS_TAIL_AA = "SFYSGAQRHLCQGYHNPSQQEHSILNSQPPL"  # 31 aa (junction + right[2:92])
 MUC1FS_TAIL_CORE_AA = "FYSGAQRHLCQGYHNPSQQEHSILNSQPPL"  # 30 aa in right[2:92]
-MUC1FS_MOTIF_20AA = "SPRCHLGPGHQAGPGLHRPP"
 MUC1FS_MOTIF_16AA = "RCHLGPGHQAGPGLHR"
 EXPLORATORY_PROGNOSIS_NOTE = (
     "Exploratory/research-use MUC1-fs metrics (Ouahmane et al. 2026; "
@@ -48,73 +46,123 @@ EXPLORATORY_PROGNOSIS_NOTE = (
 def segment_vntr_unit_bounds(vntr_seq: str, repeat_seqs: set[str], unit_len: int = 60) -> list[int]:
     """Segment a VNTR DNA sequence into repeat-unit boundaries ``[0, ..., len(vntr_seq)]``.
 
-    Matches canonical ``unit_len``-bp repeats greedily left-to-right and resyncs
-    at the next canonical repeat boundary whenever a mutated or SNP-carrying unit
-    is encountered. On 0- or 1-mutation VNTRs this yields the exact same bounds as
-    a left/right-only scan, while avoiding multi-mutation block collapse.
+    Uses an exact O(n) backward dynamic program over canonical repeat anchors
+    maximizing ``(canonical_units, -gap_count, -total_gap_dev, terminal_ins_bonus)``
+    subject to every non-canonical unit having length ``>= unit_len // 2``.
+    This prevents out-of-phase canonical matches (such as shifted Repeat ``7``
+    at offset +42 inside ``X+X`` / ``5+X`` / ``B+X``) from creating sub-unit
+    fragments to steal phase, even across multi-mutation and multi-SNP VNTRs.
     """
+    from bisect import bisect_left
+
     vntr = vntr_seq.upper()
     n = len(vntr)
     if n == 0:
         return [0]
-    prefixes = {s[:6] for s in repeat_seqs if len(s) >= 6}
+    if unit_len <= 0 or n < unit_len or not repeat_seqs:
+        return [0, n]
+
+    half_unit = max(1, unit_len // 2)
+    limit = n - unit_len
+    canon_starts = [i for i in range(limit + 1) if vntr[i : i + unit_len] in repeat_seqs]
+    if not canon_starts:
+        return [0, n]
+    canon_set = set(canon_starts)
+
+    # Every boundary in an optimal segmentation is 0, n, a canonical start, or a canonical end.
+    nodes_set = {0, n}
+    for s in canon_starts:
+        nodes_set.add(s)
+        nodes_set.add(s + unit_len)
+    nodes = sorted(nodes_set)
+
+    # dp[pos] = (canon_units, -gap_count, -total_gap_dev, terminal_ins_bonus) from pos to n.
+    # Unreachable tail nodes (0 < n - pos < half_unit) are absent from dp.
+    dp: dict[int, tuple[int, int, int, int]] = {n: (0, 0, 0, 0)}
+    choice: dict[int, int] = {}
+
+    for pos in reversed(nodes[:-1]):
+        best_score: tuple[int, int, int, int] | None = None
+        best_next = -1
+
+        if pos in canon_set:
+            nxt = pos + unit_len
+            if nxt in dp:
+                c_units, c_gaps, c_dev, c_bonus = dp[nxt]
+                cand = (c_units + 1, c_gaps, c_dev, c_bonus)
+                if best_score is None or cand > best_score:
+                    best_score = cand
+                    best_next = nxt
+
+        # Open a valid non-canonical unit [pos, j) with j - pos >= half_unit.
+        # Terminal 3' insertions (e.g. X:dupA = X + "A") match a canonical repeat over
+        # their first unit_len bp, breaking ties in favor of attributing the extra base
+        # to the preceding unit rather than the following one.
+        ins_bonus = 1 if pos in canon_set else 0
+        idx = bisect_left(canon_starts, pos + half_unit)
+        stop_pos: int | None = None
+        while idx < len(canon_starts):
+            j = canon_starts[idx]
+            if stop_pos is not None and j >= stop_pos:
+                break
+            if j in dp:
+                if stop_pos is None:
+                    stop_pos = j + unit_len + half_unit
+                gap_len = j - pos
+                units_est = max(1, round(gap_len / unit_len))
+                dev = abs(gap_len - units_est * unit_len)
+                c_units, c_gaps, c_dev, c_bonus = dp[j]
+                cand = (c_units, c_gaps - 1, c_dev - dev, c_bonus + ins_bonus)
+                if best_score is None or cand > best_score:
+                    best_score = cand
+                    best_next = j
+            idx += 1
+
+        if n - pos >= half_unit and stop_pos is None:
+            gap_len = n - pos
+            units_est = max(1, round(gap_len / unit_len))
+            dev = abs(gap_len - units_est * unit_len)
+            cand = (0, -1, -dev, ins_bonus)
+            if best_score is None or cand > best_score:
+                best_score = cand
+                best_next = n
+
+        if best_score is not None:
+            dp[pos] = best_score
+            choice[pos] = best_next
+
+    if 0 not in choice:
+        return [0, n]
+
     bounds = [0]
     pos = 0
     while pos < n:
-        if pos + unit_len <= n and vntr[pos : pos + unit_len] in repeat_seqs:
-            after = pos + unit_len
-            if after == n or (
-                after + unit_len <= n and vntr[after : after + unit_len] in repeat_seqs
-            ):
-                pos = after
-                bounds.append(pos)
-                continue
-            # A mutated unit with a terminal insertion (e.g. X:dupA = X + "A") matches
-            # a canonical repeat over its first unit_len bases; absorb tiny trailing
-            # bases (< unit_len // 2) rather than emitting a spurious 1-bp unit.
-            half_unit = max(1, unit_len // 2)
-            if n - after < half_unit:
-                bounds.append(n)
-                break
-            absorbed: int | None = None
-            max_probe = min(after + half_unit - 1, n - unit_len)
-            for nxt in range(after + 1, max_probe + 1):
-                if prefixes and vntr[nxt : nxt + 6] not in prefixes:
-                    continue
-                if vntr[nxt : nxt + unit_len] in repeat_seqs:
-                    absorbed = nxt
-                    break
-            pos = absorbed if absorbed is not None else after
-            bounds.append(pos)
-            continue
-
-        # Non-canonical unit starting at pos: resync at the next canonical repeat.
-        # Prefer a candidate that continues cleanly into another canonical repeat or VNTR end.
-        fallback_nxt: int | None = None
-        chosen_nxt: int | None = None
-        limit = n - unit_len
-        for nxt in range(pos + 1, limit + 1):
-            if prefixes and vntr[nxt : nxt + 6] not in prefixes:
-                continue
-            if vntr[nxt : nxt + unit_len] not in repeat_seqs:
-                continue
-            if fallback_nxt is None:
-                fallback_nxt = nxt
-            after = nxt + unit_len
-            if after == n or (
-                after + unit_len <= n and vntr[after : after + unit_len] in repeat_seqs
-            ):
-                chosen_nxt = nxt
-                break
-
-        nxt_pos = chosen_nxt if chosen_nxt is not None else fallback_nxt
-        if nxt_pos is None:
-            bounds.append(n)
-            break
-        bounds.append(nxt_pos)
-        pos = nxt_pos
-
+        pos = choice[pos]
+        bounds.append(pos)
     return bounds
+
+
+def _closest_canonical_repeat(mut_unit: str, repeats_dict: Mapping[str, str]) -> str:
+    """Infer the closest canonical repeat to ``mut_unit`` by ``(lcp + lcs, lcp)``."""
+    best_key = (-1, -1)
+    best_seq = ""
+    m_len = len(mut_unit)
+    for sym in sorted(repeats_dict):
+        cand = repeats_dict[sym].upper()
+        c_len = len(cand)
+        limit = min(m_len, c_len)
+        lcp = 0
+        while lcp < limit and mut_unit[lcp] == cand[lcp]:
+            lcp += 1
+        lcs = 0
+        rem = limit - lcp
+        while lcs < rem and mut_unit[m_len - 1 - lcs] == cand[c_len - 1 - lcs]:
+            lcs += 1
+        score = (lcp + lcs, lcp)
+        if score > best_key:
+            best_key = score
+            best_seq = cand
+    return best_seq
 
 
 def _count_motif_matches(
@@ -216,6 +264,10 @@ def _resolve_frameshift_origin(
     if fs_bp_start is not None and fs_unit_len is not None:
         base_aa = fs_bp_start // 3
         wt_unit = repeats_dict.get(fs_symbol, "").upper() if (repeats_dict and fs_symbol) else ""
+        if not wt_unit and repeats_dict:
+            wt_unit = _closest_canonical_repeat(
+                vntr[fs_bp_start : fs_bp_start + fs_unit_len], repeats_dict
+            )
         if wt_unit:
             wt_aa = dna_to_protein(wt_unit, include_stop=True)
             mut_slice_end = min(len(vntr), fs_bp_start + max(fs_unit_len, len(wt_unit)) + 2)
@@ -322,7 +374,7 @@ def analyze_exon2_frameshift(
     has_canonical_muc1_fs_tail = (
         reading_frame_shift == "+1_mod3"
         and ptc_offset_post_vntr_bp == MUC1FS_PTC_OFFSET_BP
-        and prot_to_stop.endswith(MUC1FS_TAIL_AA)
+        and prot_to_stop.endswith(MUC1FS_TAIL_CORE_AA)
     )
     produces_muc1_fs = has_canonical_muc1_fs_tail
 
@@ -350,7 +402,7 @@ def analyze_exon2_frameshift(
         post_vntr_fs_tail_aa = max(0, stop_idx - total_vntr_aa)
         muc1_fs_translated_aa = max(0, stop_idx - start_aa)
         total_mutant_protein_aa: int | None = EXON1_EXON2_5P_AA_SHORT + len(prot_to_stop)
-        fs_peptide_tail = MUC1FS_TAIL_AA
+        fs_peptide_tail = prot_to_stop[-len(MUC1FS_TAIL_AA) :]
         muc1_fs_repeat_count, _ = _count_motif_matches(prot_to_stop)
     else:
         muc1_fs_vntr_aa = 0

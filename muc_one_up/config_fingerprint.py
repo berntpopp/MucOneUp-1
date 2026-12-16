@@ -63,6 +63,7 @@ PATH_KEYS = frozenset(
         "minimap2",  # tools
         "pbsim3",  # tools
         "ccs",  # tools
+        "bedtools",  # tools
     ]
 )
 

@@ -305,6 +305,7 @@ CONFIG_SCHEMA: dict[str, Any] = {
                 "minimap2": {"type": "string"},
                 "pbsim3": {"type": "string"},
                 "ccs": {"type": "string"},
+                "bedtools": {"type": "string"},
             },
             "required": ["samtools"],
             "additionalProperties": False,

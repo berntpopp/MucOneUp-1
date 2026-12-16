@@ -245,7 +245,8 @@ def test_ont_nanosim_rejects_allele_weights_and_bad_values(tmp_path):
     )
     assert res_nanosim.exit_code != 0 and "pbsim3-fragments" in res_nanosim.output
 
-    res_bad, _ = _invoke(
-        tmp_path, ["amplicon", "--platform", "ont", "--allele-weights", "-0.1,1.1"]
-    )
-    assert res_bad.exit_code != 0 and "non-negative" in res_bad.output
+    for bad_weights in ("-0.1,1.1", "nan,1.0", "inf,0.5", "0.5,,0.5", ",0.5"):
+        res_bad, _ = _invoke(
+            tmp_path, ["amplicon", "--platform", "ont", "--allele-weights", bad_weights]
+        )
+        assert res_bad.exit_code != 0, f"expected failure for --allele-weights {bad_weights!r}"

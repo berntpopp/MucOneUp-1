@@ -372,7 +372,7 @@ def _canonical_unit_flags(
             seq[bounds[u] : bounds[u + 1]].upper() in canonical_repeats for u in range(n_units)
         )
     lengths = [bounds[u + 1] - bounds[u] for u in range(n_units)]
-    modal_len = max(set(lengths), key=lengths.count)
+    modal_len = max(sorted(set(lengths)), key=lengths.count)
     return tuple(length == modal_len for length in lengths)
 
 
@@ -477,8 +477,9 @@ def iter_amplicon_molecules(
             partner_picker: Callable[[], tuple[str | None, Sequence[int] | None]] | None = None
             if n_haps == 2:
                 other = 1 - idx
-                partner = amplicons[other]
-                bounds_partner = unit_bounds[other] if unit_bounds else None
+                if counts[other] > 0:
+                    partner = amplicons[other]
+                    bounds_partner = unit_bounds[other] if unit_bounds else None
             elif n_haps > 2:
                 other_indices = [j for j in range(n_haps) if j != idx and counts[j] > 0]
                 if other_indices:

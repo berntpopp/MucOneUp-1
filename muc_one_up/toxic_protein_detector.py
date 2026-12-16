@@ -61,6 +61,26 @@ import json
 from Bio import SeqIO
 
 
+def _scan_motif_windows(
+    region: str, consensus: str, identity_threshold: float
+) -> tuple[int, float, int | None]:
+    """Scan ``region`` with a motif-length window; return ``(count, avg_identity, first_idx)``."""
+    motif_len = len(consensus)
+    first_match_idx: int | None = None
+    repeat_count = 0
+    identity_sum = 0.0
+    for i in range(len(region) - motif_len + 1):
+        candidate = region[i : i + motif_len]
+        identity = sum(1 for a, b in zip(candidate, consensus, strict=True) if a == b) / motif_len
+        if identity >= identity_threshold:
+            if first_match_idx is None:
+                first_match_idx = i
+            repeat_count += 1
+            identity_sum += identity
+    avg_identity = identity_sum / repeat_count if repeat_count > 0 else 0.0
+    return repeat_count, avg_identity, first_match_idx
+
+
 def sliding_window_repeat_analysis(
     region: str, consensus: str, identity_threshold: float = 0.8
 ) -> tuple[int, float]:
@@ -83,17 +103,7 @@ def sliding_window_repeat_analysis(
             - The number of detected repeat matches.
             - The average identity of all detected repeats.
     """
-    motif_len = len(consensus)
-    detected_repeats = []
-    for i in range(len(region) - motif_len + 1):
-        candidate = region[i : i + motif_len]
-        identity = sum(1 for a, b in zip(candidate, consensus, strict=True) if a == b) / motif_len
-        if identity >= identity_threshold:
-            detected_repeats.append((i, candidate, identity))
-    repeat_count = len(detected_repeats)
-    avg_identity = (
-        sum(rep[2] for rep in detected_repeats) / repeat_count if repeat_count > 0 else 0.0
-    )
+    repeat_count, avg_identity, _ = _scan_motif_windows(region, consensus, identity_threshold)
     return repeat_count, avg_identity
 
 
@@ -235,20 +245,9 @@ def detect_toxic_protein_in_sequence(
                 break
 
     # --- Step 2: Repeat Analysis ---
-    # Slide a window over the variable region and compute the identity with the consensus motif.
-    motif_len = len(consensus)
-    first_match_idx: int | None = None
-    repeat_count = 0
-    identity_sum = 0.0
-    for i in range(len(variable_region) - motif_len + 1):
-        candidate = variable_region[i : i + motif_len]
-        identity = sum(1 for a, b in zip(candidate, consensus, strict=True) if a == b) / motif_len
-        if identity >= identity_threshold:
-            if first_match_idx is None:
-                first_match_idx = i
-            repeat_count += 1
-            identity_sum += identity
-    avg_identity = identity_sum / repeat_count if repeat_count > 0 else 0.0
+    repeat_count, avg_identity, first_match_idx = _scan_motif_windows(
+        variable_region, consensus, identity_threshold
+    )
 
     # Canonical MUC1-fs exon-2 C-terminal neopeptide (right[2:92] before TGA PTC).
     # Late-VNTR +1 frameshifts (e.g. dupC@55 on a 60-repeat allele) have fewer than

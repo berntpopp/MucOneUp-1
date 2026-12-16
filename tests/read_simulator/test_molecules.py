@@ -437,3 +437,21 @@ class TestV5RealismOptions:
     def test_v5_option_validation(self, bad: dict, match: str) -> None:
         with pytest.raises(ValueError, match=match):
             MoleculeModel.from_dict(bad)
+
+    def test_diploid_zero_count_allele_never_forms_chimeras(self) -> None:
+        """Diploid counts=[N, 0] must not form ghost chimeras from the absent allele."""
+        mols = build_amplicon_molecules(
+            ["A" * 120, "C" * 180],
+            [200, 0],
+            MoleculeModel(chimera_rate=0.5),
+            random.Random(19),
+        )
+        assert len(mols) == 200
+        assert all(m.kind == "full" and m.hap == 1 and "C" not in m.seq for m in mols)
+
+    def test_canonical_unit_flags_length_tie_is_deterministic(self) -> None:
+        from muc_one_up.read_simulator.molecules import _canonical_unit_flags
+
+        # Tie between lengths 60 and 61 must always pick the smaller length deterministically.
+        flags = _canonical_unit_flags("A" * 121, [0, 60, 121], None)
+        assert flags == (True, False)

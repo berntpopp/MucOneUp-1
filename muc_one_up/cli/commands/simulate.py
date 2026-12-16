@@ -178,6 +178,7 @@ def simulate(ctx, **kwargs):
         import json
 
         from ...analysis.frameshift import EXPLORATORY_PROGNOSIS_NOTE
+        from ...simulation_statistics import read_statistics_report
         from ...type_defs import HaplotypeResult, RepeatUnit
         from ..config import numbered_filename
         from ..haplotypes import generate_haplotypes
@@ -238,8 +239,6 @@ def simulate(ctx, **kwargs):
                         variant="mut" if dual_mutation_mode else "",
                     )
                 )
-                from ...simulation_statistics import read_statistics_report
-
                 stats_data = read_statistics_report(stats_path)
                 fs_summary = stats_data.get("muc1_fs_summary", {})
                 sweep_entries.append(
