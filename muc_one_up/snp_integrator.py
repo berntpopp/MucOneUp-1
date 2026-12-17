@@ -515,8 +515,13 @@ def _resolve_flanking_spec_position(
         vntr_start = vntr_boundaries[hap - 1]["start"]
         vntr_end = vntr_boundaries[hap - 1]["end"]
     else:
+        if len(seq) < left_len:
+            raise ValueError(
+                f"Flanking SNP on haplotype {hap} out of bounds: sequence length "
+                f"{len(seq)} is shorter than left flank length {left_len}"
+            )
         vntr_start = left_len
-        vntr_end = max(vntr_start, len(seq) - right_len)
+        vntr_end = len(seq) - right_len if len(seq) >= left_len + right_len else len(seq)
 
     side = str(spec["side"]).lower()
     offset = int(spec["position_offset"])
@@ -547,6 +552,12 @@ def _resolve_flanking_spec_position(
         abs_pos = vntr_end + offset
     else:
         raise ValueError(f"Invalid flank side '{side}'; expected 'left' or 'right'")
+
+    if abs_pos < 0 or abs_pos >= len(seq):
+        raise ValueError(
+            f"Flanking SNP position {abs_pos} out of bounds for haplotype {hap} "
+            f"(sequence length {len(seq)})"
+        )
 
     actual_ref = seq[abs_pos].upper()
     expected_ref = spec.get("expected_ref")
@@ -629,6 +640,16 @@ def resolve_flanking_snps(
         side = str(spec["side"]).lower()
         offset = int(spec["position_offset"])
 
+        key = (hap, abs_pos)
+        if key in seen_targets:
+            if seen_targets[key] != alt_base:
+                raise ValueError(
+                    f"Conflicting flanking SNPs at haplotype {hap} position {abs_pos}: "
+                    f"'{seen_targets[key]}' vs '{alt_base}'"
+                )
+            continue
+        seen_targets[key] = alt_base
+
         if actual_ref == alt_base:
             if spec.get("source") == "rs4072037":
                 logging.debug(
@@ -645,16 +666,6 @@ def resolve_flanking_snps(
                     actual_ref,
                 )
             continue
-
-        key = (hap, abs_pos)
-        if key in seen_targets:
-            if seen_targets[key] != alt_base:
-                raise ValueError(
-                    f"Conflicting flanking SNPs at haplotype {hap} position {abs_pos}: "
-                    f"'{seen_targets[key]}' vs '{alt_base}'"
-                )
-            continue
-        seen_targets[key] = alt_base
 
         resolved.append(
             {

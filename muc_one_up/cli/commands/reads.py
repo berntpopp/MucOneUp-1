@@ -726,7 +726,7 @@ def amplicon(
 
       # Realistic R10 ONT amplicons with per-read truth (no alignment)
       muconeup --config X reads amplicon --platform ont sample.fa \\
-        --read-profile ont_r10_sup_amplicon_v1 --no-align --seed 7
+        --read-profile ont_r10_sup_amplicon_v6 --no-align --seed 7
 
       # No PCR bias (equal coverage per allele)
       muconeup --config X reads amplicon sample.fa \\

@@ -10,7 +10,6 @@ import random
 import re
 import sys
 import threading
-import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -24,6 +23,7 @@ from muc_one_up.read_simulator.amplicon_common import AmpliconPrep, simulate_tru
 from muc_one_up.read_simulator.amplicon_pipeline import simulate_amplicon_reads_pipeline
 from muc_one_up.read_simulator.empirical_errors import (
     EmpiricalErrorModel,
+    _cached_prot,
     _scan_prot_np,
     _scan_prot_regex,
     apply_errors,
@@ -424,28 +424,72 @@ def test_skip_blake2b_v2_tiny_batch_avoids_pool_and_handles_unseeded(tmp_path: P
     assert n == 280 and len(fq_none.read_text().splitlines()) == 280 * 4
 
 
-def test_skip_blake2b_v2_speedup_over_per_base_v1() -> None:
-    """skip_blake2b_v2 achieves >= 2.5x speedup over per_base_v1 on a 3,000+ read batch."""
+class _CountingRandom(random.Random):
+    """Random subclass counting per-method RNG draws deterministically."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(seed)
+        self.random_calls = 0
+        self.gauss_calls = 0
+        self.choice_calls = 0
+        self.randbytes_calls = 0
+
+    def random(self) -> float:
+        self.random_calls += 1
+        return super().random()
+
+    def gauss(self, mu: float = 0.0, sigma: float = 1.0) -> float:
+        self.gauss_calls += 1
+        return super().gauss(mu, sigma)
+
+    def choice(self, seq: object) -> object:
+        self.choice_calls += 1
+        return super().choice(seq)  # type: ignore[arg-type]
+
+    def randbytes(self, n: int) -> bytes:
+        self.randbytes_calls += 1
+        return super().randbytes(n)
+
+    @property
+    def total_calls(self) -> int:
+        return self.random_calls + self.gauss_calls + self.choice_calls + self.randbytes_calls
+
+
+def test_skip_blake2b_v2_fast_path_reduces_rng_operations() -> None:
+    """skip_blake2b_v2 uses _quality_fast, _cached_prot, and far fewer RNG calls than per_base_v1."""
     profile = load_read_profile("ont_r10_sup_amplicon_v5")
     assert profile.errors is not None
     m1 = profile.errors.for_strand("+")
     m2 = replace(m1, rng_mode="skip_blake2b_v2")
     base = _realistic_muc1_seq()
-    seqs = [base[: 100 + i % 40] + ("C" * (i % 4)) + base[100 + i % 40 :] for i in range(3000)]
+    n_unique = 40
+    n_reads = 400
+    seqs = [
+        base[: 100 + i % n_unique] + ("C" * (i % 4)) + base[100 + i % n_unique :]
+        for i in range(n_reads)
+    ]
 
-    rng1 = random.Random(11)
-    t0 = time.perf_counter()
+    rng1 = _CountingRandom(11)
     for s in seqs:
         apply_errors(s, m1, rng1)
-    t_v1 = time.perf_counter() - t0
 
-    rng2 = random.Random(11)
-    t0 = time.perf_counter()
+    _cached_prot.cache_clear()
+    rng2 = _CountingRandom(11)
     for s in seqs:
         apply_errors(s, m2, rng2)
-    t_v2 = time.perf_counter() - t0
+    cache_info = _cached_prot.cache_info()
 
-    assert t_v1 / t_v2 >= 2.5, f"Expected >= 2.5x speedup, got {t_v1 / t_v2:.2f}x"
+    # Fast-path markers: _quality_fast uses 1 randbytes call per read instead of 64 gauss draws,
+    # and _cached_prot caches the repeated template profiles.
+    assert rng1.randbytes_calls == 0
+    assert rng1.gauss_calls == n_reads * 65
+    assert rng2.randbytes_calls == n_reads
+    assert rng2.gauss_calls == n_reads
+    assert cache_info.hits == n_reads - len(set(seqs))
+
+    # Geometric skip-sampling draws O(errors) random() calls instead of O(exposed_bases).
+    assert rng1.random_calls >= 10 * rng2.random_calls
+    assert rng1.total_calls >= 10 * rng2.total_calls
 
 
 def test_sequencer_for_resolves_threads_and_pipelines_wire_empirical(tmp_path: Path) -> None:

@@ -123,6 +123,19 @@ def integrate_snps_unified(
                 raise SNPIntegrationError(
                     f"Failed to parse SNP input file {args.snp_input_file}: {e}"
                 ) from e
+            if reserved_positions:
+                collisions = sorted(
+                    {
+                        (s["haplotype"], s["position"])
+                        for s in snps_from_source
+                        if (s["haplotype"], s["position"]) in reserved_positions
+                    }
+                )
+                if collisions:
+                    raise ValidationError(
+                        f"SNPs in {args.snp_input_file} collide with --flanking-snps / "
+                        f"--rs4072037-genotype positions: {collisions}"
+                    )
 
         elif args.random_snps:
             # Validate required parameters

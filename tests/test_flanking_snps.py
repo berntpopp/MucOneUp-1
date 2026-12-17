@@ -131,6 +131,39 @@ class TestRs4072037AndFlankingUnit:
                 flanking_snps=["1:left:-37:T"],
             )
 
+        # Reference-matching entries must also participate in conflict detection
+        with pytest.raises(ValueError, match="Conflicting flanking SNPs"):
+            integrate_flanking_snps(
+                seqs,
+                shipped_config,
+                rs4072037_genotype="G/A",
+                flanking_snps=["1:left:-37:T"],
+            )
+        with pytest.raises(ValueError, match="Conflicting flanking SNPs"):
+            integrate_flanking_snps(
+                seqs,
+                shipped_config,
+                flanking_snps=["1:left:-37:G,1:left:-37:T"],
+            )
+        with pytest.raises(ValueError, match="Conflicting flanking SNPs"):
+            integrate_flanking_snps(
+                seqs,
+                shipped_config,
+                flanking_snps=["1:left:-37:T,1:left:-37:G"],
+            )
+
+        # Identical reference-matching specs deduplicate without error
+        mod_dedup, applied_dedup = integrate_flanking_snps(
+            seqs,
+            shipped_config,
+            rs4072037_genotype="G/A",
+            flanking_snps=["1:left:-37:G"],
+        )
+        assert mod_dedup[0][len(left) - 37] == "G"
+        assert mod_dedup[1][len(left) - 37] == "A"
+        assert len(applied_dedup[0]) == 0
+        assert len(applied_dedup[1]) == 1
+
         with pytest.raises(ValueError, match="out of bounds"):
             resolve_flanking_snps(
                 parse_flanking_snps("1:left:-20000:A"),
@@ -143,6 +176,33 @@ class TestRs4072037AndFlankingUnit:
                 parse_flanking_snps("3:left:-37:A"),
                 seqs,
                 shipped_config,
+            )
+
+        # Short sequences without vntr_boundaries must raise ValueError, never IndexError
+        with pytest.raises(ValueError, match="shorter than left flank length"):
+            resolve_flanking_snps(
+                parse_flanking_snps("1:left:-37:A"),
+                ["ACGT", "ACGT"],
+                shipped_config,
+            )
+        with pytest.raises(ValueError, match="shorter than left flank length"):
+            resolve_flanking_snps(
+                parse_flanking_snps("1:right:0:A"),
+                ["ACGT", "ACGT"],
+                shipped_config,
+            )
+        with pytest.raises(ValueError, match="right flank is absent"):
+            resolve_flanking_snps(
+                parse_flanking_snps("1:right:0:A"),
+                [left + vntr, left + vntr],
+                shipped_config,
+            )
+        with pytest.raises(ValueError, match="out of bounds"):
+            resolve_flanking_snps(
+                parse_flanking_snps("1:left:-37:A"),
+                ["ACGT", "ACGT"],
+                shipped_config,
+                vntr_boundaries=[{"start": 100, "end": 200}, {"start": 100, "end": 200}],
             )
 
 
@@ -402,6 +462,25 @@ class TestFlankingSNPsCLI:
             ],
         )
         assert res_haploid.exit_code != 0
+
+        res_conflict = runner.invoke(
+            cli,
+            [
+                "--config",
+                str(CONFIG_PATH),
+                "simulate",
+                "--out-dir",
+                str(tmp_path / "conflict"),
+                "--fixed-lengths",
+                "30",
+                "--rs4072037-genotype",
+                "G/A",
+                "--flanking-snps",
+                "1:left:-37:T",
+            ],
+        )
+        assert res_conflict.exit_code != 0
+        assert "Conflicting flanking SNPs" in res_conflict.output
 
     def test_rs4072037_spec_entries_and_gg_reserves_random_snps(
         self, shipped_config: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
